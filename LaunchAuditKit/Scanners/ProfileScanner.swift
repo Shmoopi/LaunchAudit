@@ -18,13 +18,8 @@ public struct ProfileScanner: PersistenceScanner {
         do {
             output = try await PrivilegedCommand.listConfigurationProfiles().output
         } catch {
-            outcome.errors.append(ScanError(
-                category: category,
-                message: "Could not list configuration profiles: "
-                    + "\(error.localizedDescription). This category needs root — "
-                    + "either approve the LaunchAudit helper in System Settings → "
-                    + "General → Login Items & Extensions, or run `sudo launchaudit scan`.",
-                isPermissionDenied: true
+            outcome.errors.append(ScanErrorFactory.needsPrivilege(
+                "Could not list configuration profiles", error: error, category: category
             ))
             return outcome
         }
@@ -37,13 +32,19 @@ public struct ProfileScanner: PersistenceScanner {
                 category: category,
                 message: "`profiles list` returned nothing. This normally means the "
                     + "scan lacked root privileges rather than that no profiles exist.",
-                isPermissionDenied: !PathUtilities.isRoot
+                isPermissionDenied: !PathUtilities.isRoot,
+                lostCoverage: true
             ))
             return outcome
         }
 
         if trimmed.hasPrefix("<?xml") || trimmed.hasPrefix("<plist") {
-            outcome.items = parseProfilesXML(output)
+            do {
+                outcome.items = try parseProfilesXML(output)
+            } catch {
+                // The whole category comes from this one document.
+                outcome.errors.append(scanError(error, lostCoverage: true))
+            }
         } else {
             outcome.items = parseProfilesText(output)
         }
@@ -56,14 +57,11 @@ public struct ProfileScanner: PersistenceScanner {
     /// device-wide profiles and one key per user for user-scoped ones. Reading only
     /// `_computerlevel` — which is what this used to do — silently dropped every
     /// per-user profile.
-    func parseProfilesXML(_ xml: String) -> [PersistenceItem] {
-        guard let data = xml.data(using: .utf8),
-              let plist = try? PlistParser().parse(data: data) else {
-            return []
-        }
+    func parseProfilesXML(_ xml: String) throws -> [PersistenceItem] {
+        let plist = try PlistParser().parse(data: Data(xml.utf8))
 
         var items: [PersistenceItem] = []
-        for (domain, value) in plist {
+        for (domain, value) in plist.sorted(by: { $0.key < $1.key }) {
             guard let profiles = value as? [[String: Any]] else { continue }
             let owner: ItemOwner = domain == "_computerlevel" ? .system : .user(domain)
             for profile in profiles {

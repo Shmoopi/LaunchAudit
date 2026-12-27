@@ -50,7 +50,15 @@ public struct AutomatorScanner: PersistenceScanner {
             guard let path else { continue }
             let documentPath = (path as NSString)
                 .appendingPathComponent("Contents/document.wflow")
-            guard let dict = try? PlistParser().parse(at: documentPath) else { continue }
+            guard PathStatus.of(documentPath) != .absent else { continue }
+            let dict: [String: Any]
+            do {
+                dict = try PlistParser().parse(at: documentPath)
+            } catch {
+                // The actions are the part that matters, so say they were not seen.
+                outcome.errors.append(scanError(error, path: documentPath))
+                continue
+            }
 
             var actionNames: [String] = []
             if let actions = dict["actions"] as? [[String: Any]] {

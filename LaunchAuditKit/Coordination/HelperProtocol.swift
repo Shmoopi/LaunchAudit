@@ -1,25 +1,16 @@
 import Foundation
+import Security
 
 /// XPC protocol for the privileged helper tool.
-/// The helper runs as root and provides access to restricted system paths
-/// and privileged commands that the main app cannot execute as a regular user.
-/// World-readable paths (e.g. /Library/LaunchDaemons, /etc/pam.d) are read
-/// directly by the main app without privilege escalation.
+///
+/// The helper runs as root, so it does as little as possible: two fixed commands
+/// and reads of a short list of root-only files. World-readable locations
+/// (`/Library/LaunchDaemons`, `/etc/pam.d`, launchd's override database) are read
+/// by the app itself.
 @objc public protocol LaunchAuditHelperProtocol {
-
-    /// Read all plist files in a directory and return their contents.
-    func readPlistFiles(
-        inDirectory path: String,
-        reply: @escaping ([Data]?, String?) -> Void
-    )
 
     /// Run sfltool dumpbtm and return the output.
     func dumpBTM(
-        reply: @escaping (String?, String?) -> Void
-    )
-
-    /// Run kmutil showloaded and return the output.
-    func listLoadedKexts(
         reply: @escaping (String?, String?) -> Void
     )
 
@@ -28,14 +19,15 @@ import Foundation
         reply: @escaping (String?, String?) -> Void
     )
 
-    /// Check launchd status for a specific label.
-    func checkLaunchdStatus(
-        label: String,
-        domain: String,
-        reply: @escaping (String?, String?) -> Void
+    /// Names of the per-user crontabs in `/private/var/at/tabs`.
+    func listCrontabs(
+        reply: @escaping ([String]?, String?) -> Void
     )
 
-    /// Read the contents of a file at a specific (allowlisted) path.
+    /// Read one of the files `HelperConstants.isPathAllowed` accepts.
+    ///
+    /// Both arguments are nil when the file does not exist, which is a real
+    /// answer ("nothing configured") and must not look like a failure.
     func readFileContents(
         atPath path: String,
         reply: @escaping (Data?, String?) -> Void
@@ -47,67 +39,68 @@ public enum HelperConstants {
     public static let machServiceName = "net.shmoopi.launchaudit.helper"
     public static let helperBundleID = "net.shmoopi.launchaudit.helper"
     public static let appBundleID = "net.shmoopi.launchaudit"
+    public static let daemonPlistName = "net.shmoopi.launchaudit.helper.plist"
 
-    /// Directories the helper is allowed to read from.
-    /// Only includes paths that require elevated privileges.
-    /// World-readable paths (/Library/LaunchDaemons, /Library/LaunchAgents,
-    /// /Library/Extensions, /etc/pam.d, etc.) are read directly by the
-    /// main app without privilege escalation.
-    public static let allowedPaths: Set<String> = [
-        "/private/var/db/emondClients",
-        "/private/var/db/ConfigurationProfiles",
-        "/private/var/db/com.apple.backgroundtaskmanagement",
-        "/private/var/at",
-        "/private/var/db/com.apple.xpc.launchd",
-        "/private/var/root/Library/Preferences",
-    ]
+    /// Where login and logout hooks are configured. Readable by root alone.
+    public static let rootLoginWindowPreferences =
+        "/private/var/root/Library/Preferences/com.apple.loginwindow.plist"
 
-    /// Check whether a path is inside an allowed directory.
+    /// Per-user crontabs. Readable by root alone.
+    public static let crontabDirectory = "/private/var/at/tabs"
+
+    /// The individual files the helper will read.
+    public static let allowedFiles: Set<String> = [rootLoginWindowPreferences]
+
+    /// Directories whose *immediate* files the helper will read. Nothing deeper.
+    public static let allowedDirectories: Set<String> = [crontabDirectory]
+
+    /// Everything the helper can read.
     ///
-    /// Two defects were fixed here.
+    /// This used to include all of root's Preferences and four databases that no
+    /// caller ever asked for. Background Task Management and profiles go through
+    /// Apple's own commands and need no file access here.
+    public static var allowedPaths: Set<String> { allowedFiles.union(allowedDirectories) }
+
+    /// Whether the helper may read `path`.
     ///
-    /// 1. `NSString.standardizingPath` **strips a leading `/private`** whenever the
-    ///    result still resolves, so `/private/var/at/jobs` became `/var/at/jobs`,
-    ///    which matched none of the entries — the `at`-jobs read silently failed
-    ///    with "not in allowlist". Worse, the behaviour was existence-dependent, so
-    ///    the same logical path could pass or fail depending on whether the file
-    ///    happened to exist.
-    /// 2. `hasPrefix` has no component boundary, so `/private/var/attacker` matched
-    ///    the `/private/var/at` entry.
+    /// Compares whole path components, after canonicalizing with `normalize` and,
+    /// when the path exists, with `realpath(3)`. `NSString.standardizingPath` is
+    /// not used because it strips a leading `/private` only when the result
+    /// exists, and `hasPrefix` alone is not used because `/private/var/attacker`
+    /// begins with `/private/var/at`.
     ///
-    /// Both are addressed by canonicalizing with `realpath(3)` — which resolves
-    /// symlinks for real, rather than removing `..` lexically and leaving a
-    /// symlinked intermediate component free to escape — and then comparing whole
-    /// path components.
+    /// This is a first check with a clear error. The one that counts is made on
+    /// the opened descriptor: see `SafeRead.data(atPath:maxBytes:whereRealPath:)`.
     public static func isPathAllowed(_ path: String) -> Bool {
-        // Absolute paths only.
-        guard path.hasPrefix("/") else { return false }
-
-        // Lexical containment check first. This is deterministic and does not depend
-        // on the path existing or on the caller's ability to stat it — the helper
-        // must give the same answer either way.
-        guard isLexicallyInsideAllowedDirectory(normalize(path)) else { return false }
-
-        // Then, if the path exists, confirm that where it *actually* resolves to is
-        // still inside an allowed directory. This is what stops a symlink planted
-        // inside an allowed directory from widening the boundary.
-        guard let resolved = realpath(path, nil) else {
-            // Not present yet; the lexical check above is the answer.
-            return true
-        }
-        defer { free(resolved) }
-        return isLexicallyInsideAllowedDirectory(normalize(String(cString: resolved)))
+        isPathAllowed(path, files: allowedFiles, directories: allowedDirectories)
     }
 
-    private static func isLexicallyInsideAllowedDirectory(_ candidate: String) -> Bool {
-        for directory in allowedPaths {
-            let normalized = normalize(directory)
-            if candidate == normalized { return true }
-            // Require a component boundary: `/private/var/attacker` must not match
-            // the `/private/var/at` entry.
-            if candidate.hasPrefix(normalized + "/") { return true }
+    static func isPathAllowed(
+        _ path: String, files: Set<String>, directories: Set<String>
+    ) -> Bool {
+        guard path.hasPrefix("/"), !path.contains("\0") else { return false }
+
+        // Deterministic, and independent of what exists.
+        guard isListed(normalize(path), files: files, directories: directories) else {
+            return false
         }
-        return false
+        // Then where it really leads, so a symlink cannot widen the boundary.
+        guard let resolved = realpath(path, nil) else { return true }
+        defer { free(resolved) }
+        return isListed(normalize(String(cString: resolved)), files: files, directories: directories)
+    }
+
+    /// `candidate` must already be canonical.
+    static func isListed(
+        _ candidate: String, files: Set<String>, directories: Set<String>
+    ) -> Bool {
+        if files.contains(where: { normalize($0) == candidate }) { return true }
+        return directories.contains { directory in
+            let base = normalize(directory)
+            guard candidate != base else { return true }
+            guard candidate.hasPrefix(base + "/") else { return false }
+            return !candidate.dropFirst(base.count + 1).contains("/")
+        }
     }
 
     /// Canonicalize a path textually: resolve `.` and `..`, collapse duplicate
@@ -143,5 +136,71 @@ public enum HelperConstants {
             }
         }
         return result
+    }
+}
+
+// MARK: - Peer authentication
+
+/// Code requirements each side of the XPC connection demands of the other.
+public enum HelperTrust {
+
+    /// Requirement for the peer with bundle identifier `identifier`, or `nil` when
+    /// this process has no signing identity to compare it with.
+    ///
+    /// A build with no team identifier (unsigned, or signed to run locally) gets
+    /// `nil` and must refuse to talk: it cannot describe a trustworthy peer.
+    public static func requirement(forPeer identifier: String) -> String? {
+        guard let teamID = ownTeamIdentifier() else { return nil }
+        #if DEBUG
+        // Local debug builds are signed with an Apple Development certificate.
+        // Same team, but not a Developer ID.
+        return requirement(identifier: identifier, teamID: teamID, requiresDeveloperID: false)
+        #else
+        return requirement(identifier: identifier, teamID: teamID, requiresDeveloperID: true)
+        #endif
+    }
+
+    /// Pinning the identifier alone is not enough: `identifier "…" and anchor apple
+    /// generic` is satisfied by anyone with an Apple developer account. The
+    /// `subject.OU` pin makes it specific to our team. The two certificate markers
+    /// limit that to Developer ID distribution signing (intermediate …6.2.6 and
+    /// leaf …6.1.13), so a development or ad hoc distribution certificate of the
+    /// same team, which is held by far more machines, does not qualify.
+    static func requirement(
+        identifier: String, teamID: String, requiresDeveloperID: Bool
+    ) -> String? {
+        // `setCodeSigningRequirement` raises for a malformed string, so only
+        // interpolate values of the documented shape.
+        guard teamID.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil,
+              identifier.range(of: #"^[A-Za-z0-9.\-]+$"#, options: .regularExpression) != nil
+        else { return nil }
+
+        var clauses = ["identifier \"\(identifier)\"", "anchor apple generic"]
+        if requiresDeveloperID {
+            clauses.append("certificate 1[field.1.2.840.113635.100.6.2.6]")
+            clauses.append("certificate leaf[field.1.2.840.113635.100.6.1.13]")
+        }
+        clauses.append("certificate leaf[subject.OU] = \"\(teamID)\"")
+        return clauses.joined(separator: " and ")
+    }
+
+    /// The team that signed the running process. Read from our own signature
+    /// rather than hard-coded, so it cannot drift out of sync with the build.
+    static func ownTeamIdentifier() -> String? {
+        var code: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let code else { return nil }
+
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess,
+              let staticCode else { return nil }
+
+        var infoRef: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef
+        ) == errSecSuccess,
+              let info = infoRef as? [String: Any],
+              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              !teamID.isEmpty else { return nil }
+        return teamID
     }
 }

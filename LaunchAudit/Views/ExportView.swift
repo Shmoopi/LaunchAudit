@@ -2,25 +2,29 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ExportView: View {
-    @EnvironmentObject var viewModel: ScanViewModel
-    @Environment(\.dismiss) var dismiss
+    @Environment(ScanViewModel.self) private var viewModel
+    @Environment(\.dismiss) private var dismiss
 
-    @State private var includeFilteredOnly = false
-    @State private var isExporting = false
+    /// Rendered when Export is clicked. It used to be rebuilt, on the main thread,
+    /// every time this view was evaluated.
+    @State private var document: ExportDocument?
+    @State private var isShowingSavePanel = false
+    @State private var renderTask: Task<Void, Never>?
     @State private var savedURL: URL?
     @State private var errorMessage: String?
 
     var body: some View {
+        @Bindable var viewModel = viewModel
         VStack(alignment: .leading, spacing: 16) {
             Text("Export Scan Results")
                 .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
 
             Picker("Format", selection: $viewModel.exportFormat) {
-                Text("JSON").tag(ExportFormat.json)
-                Text("CSV").tag(ExportFormat.csv)
-                Text("HTML Report").tag(ExportFormat.html)
+                ForEach(ExportFormat.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
             .pickerStyle(.segmented)
+            .disabled(isRendering)
 
             Text(formatDescription)
                 .font(.callout)
@@ -28,114 +32,131 @@ struct ExportView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            // The GUI used to export `lastResult` — the *unfiltered* set — while the
-            // window showed a filtered view, so the operator sent a file containing
-            // items they had never seen. Now the choice is explicit, and either way
-            // the report records which filters produced it.
-            Toggle(isOn: $includeFilteredOnly) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Export only what is currently shown")
-                    Text(scopeDescription)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            // The window usually shows a filtered view, so the choice is explicit,
+            // and either way the report records which filters produced it.
+            Picker("Include", selection: $viewModel.exportScope) {
+                Text("All \(viewModel.lastResult?.items.count ?? 0) items")
+                    .tag(ExportScope.everything)
+                Text("Only what the current filters show (\(viewModel.filteredItems.count))")
+                    .tag(ExportScope.filtered)
+                if !viewModel.selectedItemIDs.isEmpty {
+                    Text("Only the selection (\(viewModel.selectedItemIDs.count))")
+                        .tag(ExportScope.selection)
                 }
             }
-            .toggleStyle(.checkbox)
-            .disabled(!viewModel.hasActiveFilters)
+            .pickerStyle(.radioGroup)
+            .disabled(isRendering)
 
+            if viewModel.lastResult?.isPartial == true {
+                message("This scan was stopped before it finished. The report says so.",
+                        symbol: "exclamationmark.triangle.fill", tint: RiskLevel.medium.glyphColor)
+            }
             if let savedURL {
-                Label("Saved to \(savedURL.lastPathComponent)", systemImage: "checkmark.circle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.green)
+                message("Saved to \(savedURL.lastPathComponent)",
+                        symbol: "checkmark.circle.fill", tint: RiskLevel.low.glyphColor)
             }
             if let errorMessage {
-                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                message(errorMessage, symbol: "exclamationmark.octagon.fill",
+                        tint: RiskLevel.critical.glyphColor)
             }
 
             HStack {
-                Button("Cancel") { dismiss() }
+                Button(savedURL == nil ? "Cancel" : "Done") { dismiss() }
                     .keyboardShortcut(.cancelAction)
 
                 Spacer()
 
+                if isRendering {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Preparing the report")
+                }
                 if let savedURL {
                     Button("Reveal in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([savedURL])
                     }
                 }
-
-                Button("Export…") { isExporting = true }
+                Button("Export…", action: export)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
-                    .disabled(viewModel.lastResult == nil)
+                    .disabled(viewModel.lastResult == nil || isRendering)
             }
         }
         .padding()
         .frame(width: 440)
+        .onChange(of: viewModel.exportFormat) { clearOutcome() }
+        .onChange(of: viewModel.exportScope) { clearOutcome() }
+        .onDisappear { renderTask?.cancel() }
         // `fileExporter` handles sheet attachment, the save panel, the error path
-        // and dismissal ordering. The previous `NSSavePanel.begin { }` opened a
-        // detached panel and then dismissed this sheet immediately, so the window
-        // vanished while the panel was still up — and a write failure was reported
-        // only as `print("Export error: …")` to the console.
+        // and dismissal ordering.
         .fileExporter(
-            isPresented: $isExporting,
-            document: exportDocument,
-            contentType: contentType,
+            isPresented: $isShowingSavePanel,
+            document: document,
+            contentType: viewModel.exportFormat.contentType,
             defaultFilename: defaultFilename
         ) { result in
+            document = nil
             switch result {
             case .success(let url):
                 savedURL = url
                 errorMessage = nil
             case .failure(let error):
-                errorMessage = "Could not save the report: \(error.localizedDescription)"
-                savedURL = nil
+                fail(error)
             }
         }
     }
 
-    // MARK: - Content
+    private var isRendering: Bool { renderTask != nil }
 
-    private var exportedResult: ScanResult? {
-        guard let result = viewModel.lastResult else { return nil }
-        guard includeFilteredOnly, viewModel.hasActiveFilters else { return result }
-        return result.filtered(
-            items: viewModel.filteredItems,
-            describedBy: viewModel.activeFilterDescriptions
-        )
-    }
-
-    private var exportDocument: ExportDocument? {
-        guard let result = exportedResult else { return nil }
-        return ExportDocument(result: result, format: viewModel.exportFormat)
-    }
-
-    private var scopeDescription: String {
-        guard viewModel.hasActiveFilters else {
-            return "No filters are active — the full scan will be exported."
+    private func message(_ text: String, symbol: String, tint: Color) -> some View {
+        Label {
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(tint)
         }
-        let shown = viewModel.filteredItems.count
-        let total = viewModel.lastResult?.items.count ?? 0
-        return includeFilteredOnly
-            ? "\(shown) of \(total) items"
-            : "All \(total) items, including those hidden by the current filters"
+        .font(.callout)
     }
 
-    private var contentType: UTType {
-        switch viewModel.exportFormat {
-        case .json: return .json
-        case .csv: return .commaSeparatedText
-        case .html: return .html
+    // MARK: - Export
+
+    /// Render off the main actor, then ask where to save.
+    private func export() {
+        guard renderTask == nil,
+              let result = viewModel.resultForExport(scope: viewModel.exportScope) else { return }
+        clearOutcome()
+        let format = viewModel.exportFormat
+        renderTask = Task {
+            defer { renderTask = nil }
+            do {
+                let data = try await Task.detached {
+                    try ReportRenderer.render(result, as: format)
+                }.value
+                guard !Task.isCancelled else { return }
+                document = ExportDocument(data: data)
+                isShowingSavePanel = true
+            } catch {
+                fail(error)
+            }
         }
+    }
+
+    private func clearOutcome() {
+        savedURL = nil
+        errorMessage = nil
+    }
+
+    private func fail(_ error: Error) {
+        savedURL = nil
+        errorMessage = "The report could not be saved: \(error.localizedDescription)"
     }
 
     private var defaultFilename: String {
         let host = viewModel.lastResult?.hostname ?? "scan"
-        let safeHost = host.replacingOccurrences(of: "/", with: "-")
-        return "launchaudit-\(safeHost)-\(dateString())"
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmm"
+        return "launchaudit-\(host.replacingOccurrences(of: "/", with: "-"))-"
+            + formatter.string(from: Date())
     }
 
     private var formatDescription: String {
@@ -151,30 +172,15 @@ struct ExportView: View {
                 + "risk legend — readable by someone who did not run the scan."
         }
     }
-
-    private func dateString() -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HHmm"
-        return formatter.string(from: Date())
-    }
 }
 
-/// Wraps a rendered report for `fileExporter`.
+/// A rendered report, for `fileExporter`.
 struct ExportDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.json, .commaSeparatedText, .html] }
+    static var readableContentTypes: [UTType] { ExportFormat.allCases.map(\.contentType) }
 
     let data: Data
 
-    init(result: ScanResult, format: ExportFormat) {
-        switch format {
-        case .json:
-            data = (try? JSONExporter().export(result)) ?? Data()
-        case .csv:
-            data = Data(CSVExporter().export(result).utf8)
-        case .html:
-            data = Data(HTMLExporter().export(result).utf8)
-        }
-    }
+    init(data: Data) { self.data = data }
 
     init(configuration: ReadConfiguration) throws {
         data = configuration.file.regularFileContents ?? Data()
@@ -183,8 +189,4 @@ struct ExportDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
     }
-}
-
-public enum ExportFormat: String, Sendable {
-    case json, csv, html
 }

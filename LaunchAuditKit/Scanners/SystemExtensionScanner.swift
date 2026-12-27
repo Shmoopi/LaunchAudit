@@ -19,7 +19,8 @@ public struct SystemExtensionScanner: PersistenceScanner {
             outcome.errors.append(ScanError(
                 category: category,
                 message: "systemextensionsctl list produced no output",
-                isPermissionDenied: false
+                isPermissionDenied: false,
+                lostCoverage: true
             ))
             return outcome
         }
@@ -38,7 +39,12 @@ public struct SystemExtensionScanner: PersistenceScanner {
     /// The previous parser split on whitespace, discarded the name column and then
     /// derived a name from the last dot-component of the bundle ID — so LuLu was
     /// displayed as "extension" and ProtonVPN as "WireGuard-Extension".
-    func parseSystemExtensionsList(_ output: String) -> [PersistenceItem] {
+    ///
+    /// - Parameter root: where staged bundles live; injectable for tests.
+    func parseSystemExtensionsList(
+        _ output: String,
+        root: String = "/Library/SystemExtensions"
+    ) -> [PersistenceItem] {
         var items: [PersistenceItem] = []
 
         for line in output.components(separatedBy: "\n") {
@@ -82,7 +88,7 @@ public struct SystemExtensionScanner: PersistenceScanner {
             // Third-party system extensions are among the highest-privilege code
             // on a Mac; previously none of them was checked at all because no
             // executablePath was ever set.
-            let bundle = Self.locateBundle(bundleID: bundleID)
+            let bundle = Self.locateBundle(bundleID: bundleID, version: version, root: root)
 
             var metadata: [String: PlistValue] = [
                 "Source": .string("systemextensionsctl"),
@@ -91,7 +97,11 @@ public struct SystemExtensionScanner: PersistenceScanner {
             if let version { metadata["Version"] = .string(version) }
             if let state { metadata["State"] = .string(state) }
             if let teamID { metadata["TeamID"] = .string(teamID) }
-            if let bundle { metadata["BundlePath"] = .string(bundle.bundlePath) }
+            if let bundle {
+                metadata["BundlePath"] = .string(bundle.bundlePath)
+            } else {
+                metadata["BundleLocated"] = .bool(false)
+            }
 
             items.append(PersistenceItem(
                 category: category,
@@ -114,23 +124,30 @@ public struct SystemExtensionScanner: PersistenceScanner {
 
     /// Find the staged bundle for a system extension.
     /// Layout: /Library/SystemExtensions/<UUID>/<bundleID>.systemextension
-    private static func locateBundle(
-        bundleID: String
+    ///
+    /// During an upgrade the old and new versions are both staged. Only the one
+    /// matching `version` (`short/build`, as systemextensionsctl prints it) will
+    /// do; vouching for one version with the other's signature is worse than
+    /// reporting it as unverified.
+    static func locateBundle(
+        bundleID: String,
+        version: String?,
+        root: String
     ) -> (bundlePath: String, executablePath: String?)? {
-        let root = "/Library/SystemExtensions"
-        let wanted = "\(bundleID).systemextension"
-
         for container in PathUtilities.listDirectories(in: root) {
-            let candidate = (container as NSString).appendingPathComponent(wanted)
-            guard PathUtilities.exists(candidate) else { continue }
-
-            var executablePath: String?
+            let candidate = (container as NSString)
+                .appendingPathComponent("\(bundleID).systemextension")
             let infoPlist = (candidate as NSString)
                 .appendingPathComponent("Contents/Info.plist")
-            if let dict = try? PlistParser().parse(at: infoPlist),
-               let execName = dict["CFBundleExecutable"] as? String {
-                executablePath = (candidate as NSString)
-                    .appendingPathComponent("Contents/MacOS/\(execName)")
+            guard let dict = try? PlistParser().parse(at: infoPlist) else { continue }
+
+            if let version {
+                let short = dict["CFBundleShortVersionString"] as? String ?? ""
+                let build = dict["CFBundleVersion"] as? String ?? ""
+                guard version == "\(short)/\(build)" else { continue }
+            }
+            let executablePath = (dict["CFBundleExecutable"] as? String).map {
+                (candidate as NSString).appendingPathComponent("Contents/MacOS/\($0)")
             }
             return (candidate, executablePath)
         }

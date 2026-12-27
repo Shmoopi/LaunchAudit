@@ -1,7 +1,7 @@
 import XCTest
 @testable import LaunchAudit
 
-/// Tests for argument parsing and the exit-status contract.
+/// Tests for argument parsing. The exit-status contract is in `CLIRunnerTests`.
 ///
 /// `CLIParser.parse` is a pure `[String] -> CLIConfig` function and had no tests at
 /// all, despite owning every flag the tool exposes.
@@ -73,6 +73,56 @@ final class CLIParserTests: XCTestCase {
         // A text extension maps to the table renderer rather than being ignored:
         // `-o report.txt` used to print to the terminal and write nothing at all.
         XCTAssertEqual(try parse("scan", "-o", "r.txt").format, .table)
+    }
+
+    func testUnknownExtensionNeedsAnExplicitFormat() throws {
+        XCTAssertThrowsError(try parse("scan", "-o", "r.xlsx"))
+        XCTAssertEqual(try parse("scan", "-o", "r.xlsx", "--format", "csv").format, .csv)
+        XCTAssertEqual(try parse("scan", "-o", "report").format, .table)
+    }
+
+    func testStandardOutputSpellings() throws {
+        for path in ["-", "/dev/stdout"] {
+            let config = try parse("scan", "--format", "json", "-o", path)
+            XCTAssertEqual(OutputDestination(path: config.outputPath), .standardOutput)
+        }
+        XCTAssertEqual(OutputDestination(path: nil), .standardOutput)
+        XCTAssertEqual(OutputDestination(path: "a.csv"), .file("a.csv"))
+    }
+
+    func testOptionIsNotTakenAsAValue() {
+        XCTAssertThrowsError(try parse("scan", "-o", "--quiet")) {
+            XCTAssertEqual($0 as? CLIError, .missingValue("-o"))
+        }
+        XCTAssertThrowsError(try parse("scan", "--search", "-q"))
+    }
+
+    func testEqualsSyntax() throws {
+        let config = try parse("scan", "--format=json", "--min-risk=high", "--fail-on=low",
+                               "--search=-a=b", "--output=x.csv")
+        XCTAssertEqual(config.format, .json)
+        XCTAssertEqual(config.minRisk, .high)
+        XCTAssertEqual(config.failOn, .low)
+        XCTAssertEqual(config.searchQuery, "-a=b")
+        XCTAssertEqual(config.outputPath, "x.csv")
+        XCTAssertThrowsError(try parse("scan", "--format="))
+        XCTAssertThrowsError(try parse("scan", "--quiet=yes")) {
+            XCTAssertEqual($0 as? CLIError, .unexpectedValue("--quiet"))
+        }
+    }
+
+    func testExportHelpAndArgumentOrder() throws {
+        for flag in ["--help", "-h"] {
+            guard case .help("export") = try parse("export", flag).command else {
+                return XCTFail("export \(flag) must show help")
+            }
+        }
+        guard case .export("a.json") = try parse("export", "-o", "b.csv", "a.json").command
+        else { return XCTFail("options may precede the input file") }
+        XCTAssertThrowsError(try parse("export", "a.json", "b.json"))
+        // Converting a report must not silently drop its Apple items.
+        XCTAssertFalse(try parse("export", "a.json").hideApple)
+        XCTAssertTrue(try parse("export", "a.json", "--hide-apple").hideApple)
     }
 
     func testExplicitFormatBeatsExtension() throws {
@@ -194,6 +244,55 @@ final class TerminalSanitizationTests: XCTestCase {
         XCTAssertEqual(Terminal.sanitize("com.example.daemon"), "com.example.daemon")
         XCTAssertEqual(Terminal.sanitize("a\tb"), "a\tb")
         XCTAssertEqual(Terminal.sanitize("café ✓"), "café ✓")
+    }
+
+    func testReplacesLineBreaks() {
+        // LF printed a second, fake row; CR overwrote the item's own.
+        XCTAssertEqual(Terminal.sanitize("a\nb"), "a\u{FFFD}b")
+        XCTAssertEqual(Terminal.sanitize("a\rb"), "a\u{FFFD}b")
+        XCTAssertEqual(Terminal.sanitize("a\r\nb"), "a\u{FFFD}\u{FFFD}b")
+        XCTAssertEqual(Terminal.sanitize("a\u{2028}b\u{85}c"), "a\u{FFFD}b\u{FFFD}c")
+    }
+
+    /// Every attacker-controlled field, in both table layouts.
+    func testReportsContainNoRawControlCharacters() {
+        let hostile = "x\u{1B}[2K\r\nFAKE ROW\u{202E}"
+        let result = ScanResult(
+            hostname: hostile, osVersion: hostile,
+            items: [PersistenceItem(
+                category: .launchAgents, name: hostile, label: hostile,
+                configPath: hostile, executablePath: hostile, arguments: [hostile],
+                owner: .user(hostile),
+                signingInfo: SigningInfo(isSigned: true, teamIdentifier: hostile,
+                                         bundleIdentifier: hostile),
+                riskLevel: .high, riskReasons: [hostile, hostile],
+                riskMitigations: [hostile, hostile], source: .thirdParty(hostile)
+            )],
+            errors: [ScanError(category: nil, path: hostile, message: hostile)],
+            scanDuration: 0, appliedFilters: [hostile]
+        )
+        for verbose in [false, true] {
+            let text = Terminal.renderTableOutput(result, verbose: verbose)
+            XCTAssertFalse(text.unicodeScalars.contains {
+                $0.value == 0x1B || $0.value == 0x0D || $0.value == 0x202E
+            })
+            XCTAssertFalse(text.components(separatedBy: "\n").contains {
+                $0.hasPrefix("FAKE ROW")
+            })
+        }
+    }
+
+    func testVerboseShowsMitigationsAndUnverifiedSignature() {
+        let result = ScanResult(
+            items: [PersistenceItem(
+                category: .launchAgents, name: "a", riskLevel: .low,
+                riskMitigations: ["Known team", "Notarized"]
+            )],
+            errors: [], scanDuration: 0
+        )
+        let text = Terminal.renderTableOutput(result, verbose: true)
+        XCTAssertTrue(text.contains("    Mitigating:   Known team\n                  Notarized"))
+        XCTAssertTrue(text.contains("    Signed:       not verified"))
     }
 
     func testMiddleTruncationKeepsBothEnds() {

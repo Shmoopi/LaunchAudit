@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Comprehensive macOS Persistence Auditor</strong><br>
-  Discover every application, plugin, task, extension, or model registered to run on macOS.<br>
+  Discover the applications, plugins, tasks and extensions registered to run on macOS.<br>
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B-blue" alt="macOS 14+">
   <img src="https://img.shields.io/badge/swift-5.9-orange" alt="Swift 5.9">
-  <img src="https://img.shields.io/badge/xcode-16%2B-blue" alt="Xcode 16+">
+  <img src="https://img.shields.io/badge/xcode-26%2B-blue" alt="Xcode 26+">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
 </p>
 
@@ -65,9 +65,10 @@ LaunchAudit scans every known macOS persistence mechanism:
 
 ### Code Signature Verification
 
-- Validates signing status for every discovered executable
-- Checks notarization status
-- Extracts developer identity and team ID
+- Validates the signature of every discovered executable, and tells *unsigned* apart from *modified after signing*, *revoked*, *untrusted signer*, and *could not be checked*
+- Checks notarization without going online. A command-line tool or daemon has nowhere to carry its notarization ticket, so for those the answer can be **not confirmed offline**: signed by a Developer ID, notarization neither proven nor disproven
+- Shows a team ID as fact only when Apple issued the certificate; one that is merely claimed is labeled *unverified*
+- Extracts developer identity
 - Distinguishes Apple-signed system components from third-party software
 - Concurrent verification (up to 12 simultaneous checks)
 
@@ -90,7 +91,7 @@ Risk levels: **Informational** | **Low** | **Medium** | **High** | **Critical**
 - Risk distribution donut chart with hover and click interaction
 - Category bar chart (top 10)
 - Attention needed section highlighting high/critical items
-- Scan warnings for permission-denied or inaccessible locations
+- Scan warnings for anything that could not be examined, and for a scan that was stopped early
 
 ### Filtering & Search
 
@@ -145,7 +146,7 @@ Details:
 ### Requirements
 
 - macOS 14.0 (Sonoma) or later
-- Xcode 16.0 or later (for building from source)
+- Xcode 26.0 or later (for building from source)
 
 ### Download
 
@@ -176,13 +177,14 @@ brew upgrade --cask launchaudit
 
 1. Open LaunchAudit - a welcome screen explains what the app does and what it reads
 2. Click **Begin Audit** to start your first scan, or **Not Now** to look around first
-3. macOS shows a **"Background Items Added"** notification and asks you to approve the LaunchAudit helper in **System Settings → General → Login Items &  Extensions**. There is no password prompt.
-4. Declining is fine. The scan still runs; the two categories that need root are reported as *incomplete*. You can grant access later or use `sudo launchaudit scan` instead.
+3. The privileged helper is **off unless you turn it on**: tick the checkbox on the welcome screen, use the banner on the dashboard, or choose **Turn On Privileged Helper…** from the LaunchAudit menu. macOS then shows a **"Background Items Added"** notification and asks you to approve the helper in **System Settings → General → Login Items & Extensions**. There is no password prompt.
+4. Leaving it off is fine. The scan still runs; whatever needs root (Background Task Management, configuration profiles, login hooks and other accounts' crontabs) is reported as *incomplete*. You can turn the helper on later, remove it again with **Remove Privileged Helper…** in the same menu, or use `sudo launchaudit scan` instead.
 
 ### Scanning
 
 - The scan runs in three phases: **Persistence Discovery** → **Signature Verification** → **Risk Analysis**
 - Progress appears in the toolbar and can be cancelled at any point (⌘.), so previous results stay readable while a new scan runs
+- A cancelled scan is a **partial scan** and is marked as one everywhere, including in exports: what it lists is real, but something missing from it may still be on the Mac
 - Typical scans complete in a few seconds
 
 ### Navigating Results
@@ -190,7 +192,8 @@ brew upgrade --cask launchaudit
 - The **Dashboard** gives a high-level overview; the summary cards are clickable and navigate to the matching items
 - **All Items** lists everything across all categories; the sidebar lists each category with its count and highest risk
 - Selecting a row opens the **Inspector**, which explains what the mechanism is, what normal looks like for it, why this item was flagged, any mitigating factors, and a command you can copy to investigate further
-- **⌘F** searches every category at once, by name, path, label or developer
+- **⌘F** searches by name, path, label, developer, arguments, team ID, bundle ID, findings and metadata. From the Dashboard it searches every category; inside a category it searches that category and offers to widen to all items
+- **⌘1** opens the Dashboard, **⌘2** opens All Items, and **⌥⌘I** shows or hides the Inspector
 - The **Filter** menu in the toolbar hides Apple system items, filters by minimum risk, and narrows to unsigned or third-party items. Whenever a filter is active a bar across the top says so, so the numbers on screen are always explainable.
 
 ### Exporting
@@ -211,7 +214,7 @@ sudo ln -s /Applications/LaunchAudit.app/Contents/MacOS/LaunchAudit \
     /usr/local/bin/launchaudit
 ```
 
-Running `launchaudit` with no arguments in a terminal prints usage. Pass any command or flag to run headless; open the app from Finder for the GUI.
+Running `launchaudit` with no arguments opens the app. Where no window can be shown, such as over SSH, it prints usage and exits with status `1` instead. Pass any command or flag to run headless.
 
 ### Commands
 
@@ -236,7 +239,7 @@ launchaudit scan --show-apple
 # Show only high and critical risk items
 launchaudit scan --min-risk high
 
-# Show only unsigned items with full details
+# Show only items without a valid signature, with full details
 launchaudit scan --unsigned-only --verbose
 
 # Export directly to JSON
@@ -247,21 +250,23 @@ launchaudit scan -o report.html
 
 # Quiet mode for scripting
 launchaudit scan --quiet
-# Output: critical=0 high=2 medium=5 low=12 info=31 total=50
+# Output: critical=0 high=2 medium=5 low=12 info=31 total=50 errors=4 skipped=4 root=0 partial=0 unsigned=1 badsig=0 unverified=9
 ```
 
 ### Scan Options
+
+Options take their value as `--option value` or `--option=value`. Use the second form for a value that starts with `-`.
 
 #### Output Options
 
 | Option | Description |
 |--------|-------------|
 | `--format <fmt>` | Output format: `table`, `json`, `csv`, `html` (default: `table`) |
-| `-o, --output <path>` | Write output to a file (format auto-detected from extension) |
+| `-o, --output <path>` | Write output to a file; `-` means standard output. The format follows the extension (`.json`, `.csv`, `.html`, `.txt`); any other extension needs `--format` |
 | `--no-color` | Disable colored output |
 | `--no-progress` | Disable the live progress display |
-| `--quiet, -q` | Machine-readable summary as `key=value` pairs |
-| `--verbose` | Show full details for every item (signing, timestamps, risk reasons) |
+| `--quiet, -q` | Machine-readable summary as `key=value` pairs. With `-o`, the full report still goes to the file |
+| `--verbose` | Show full details for every item (signing, timestamps, risk reasons, mitigating factors) |
 
 #### Filter Options
 
@@ -270,11 +275,17 @@ launchaudit scan --quiet
 | `--show-apple` | Include Apple-signed items (hidden by default) |
 | `--hide-apple` | Hide Apple-signed items (this is the default) |
 | `--min-risk <level>` | Minimum risk level: `informational`, `low`, `medium`, `high`, `critical` |
-| `--unsigned-only` | Show only unsigned items |
+| `--unsigned-only` | Show only items without a valid signature: unsigned, modified, revoked or untrusted. Items that could not be checked are not listed |
 | `--third-party` | Show only third-party (non-Apple) items |
 | `--search, -s <query>` | Filter items by text search across names, labels, and paths |
 | `--category <id>` | Restrict scan to a specific category (repeatable) |
 | `--group <name>` | Restrict scan to a category group (repeatable) |
+
+#### Automation Options
+
+| Option | Description |
+|--------|-------------|
+| `--fail-on <level>` | Exit with status `2` when any item is at or above this level, or `3` when part of the scan is missing. See [exit codes](#what-the-exit-codes-mean) |
 
 ### Filtering by Category and Group
 
@@ -313,6 +324,10 @@ launchaudit scan --format json | jq '.items[] | select(.riskLevel == "high")'
 
 The output format is auto-detected from the file extension when using `-o`, so `--format` is only needed when writing to stdout or overriding the extension.
 
+`export` accepts the same filter, `--quiet`, `--verbose` and `--fail-on` options as `scan`. It keeps Apple items that are in the saved report unless you pass `--hide-apple`.
+
+Report files are readable only by their owner (mode `0600`), including when an existing file is overwritten. Under `sudo`, the file belongs to the user who ran `sudo`.
+
 ### Scripting and Automation
 
 ```bash
@@ -336,19 +351,27 @@ launchaudit scan --no-color > audit.log 2>&1
 
 ## Administrator Access
 
-LaunchAudit never modifies any files. It only reads system state. Some system locations require elevated privileges:
+LaunchAudit does not modify what it scans. Most locations are readable by any account, but four sources need root:
 
-- System Launch Daemons & Agents (`/Library/LaunchDaemons`, `/Library/LaunchAgents`)
-- Privileged Helper Tools (`/Library/PrivilegedHelperTools`)
-- Security & Auth Plugins
-- Kernel & System Extensions
-- Background Task Management database
-- Configuration Profiles
+- The Background Task Management database
+- Configuration profiles
+- Root's login-window preferences, where login and logout hooks are set
+- Crontabs of other accounts, root's included
+
+A few individual files, such as a launch daemon whose installer made its plist readable by root only, need root as well.
 
 There are two ways to grant it:
 
-- **GUI:** approve the LaunchAudit helper in System Settings → General → Login Items & Extensions. The helper runs as root, answers only the two privileged questions above on behalf of LaunchAudit, and exits 30 seconds after its last use. It verifies that the process talking to it is LaunchAudit, signed by the same team.
-- **CLI:** run `sudo launchaudit scan`. No background item is involved.
+- **Helper:** approve the LaunchAudit helper in System Settings → General → Login Items & Extensions. It runs as root, reads exactly the four sources above, accepts connections only from LaunchAudit signed by the same team, and exits when idle after a scan.
+- **`sudo`:** run `sudo launchaudit scan`. No background item is involved, and the individual root-only files are covered too.
+
+**What approving the helper means for other software.** The command-line tool uses the helper as well, so once it is approved, any program running on this Mac can start `launchaudit` and obtain those four read-only listings without a password. Crontabs and profiles can contain sensitive values. If that matters to you, leave the helper off and use `sudo`.
+
+**Updating.** The helper is part of the app, so it has to be updated together with it: replace the whole app rather than files inside it. If scans report helper errors after an update, turn LaunchAudit off and on again in Login Items & Extensions.
+
+### Full Disk Access
+
+Browser extensions live in folders that macOS privacy protection keeps even from root. Without **Full Disk Access**, extensions of Safari, Chrome, Firefox, Edge and other browsers may not be covered, and the report says so. Grant it in System Settings → Privacy & Security → Full Disk Access, to LaunchAudit for the app or to your terminal for the command line, then scan again. Neither the helper nor `sudo` replaces it.
 
 Either way the scan still runs without privileges - it simply covers less. Anything that could not be inspected is reported explicitly under **Scan Coverage** in the GUI, in the `Coverage` block of terminal output, and in the header of an exported HTML report. A category that could not be read is never presented as a category that found nothing.
 
@@ -357,12 +380,12 @@ Either way the scan still runs without privileges - it simply covers less. Anyth
 
 ### Is it safe to run?
 
-LaunchAudit asks for local administrator access to run privileged audits.
+Administrator access is optional; see [Administrator Access](#administrator-access) for what it adds.
 
 - **Releases are signed with a Developer ID, notarized by Apple, and stapled**, Gatekeeper opens them without a warning and without a right-click workaround.
-- **It never modifies system state.** The tool only reads. There is no code path that deletes, moves, disables or rewrites anything it scans - the only files it writes are the reports.
+- **It never modifies system state.** The tool only reads. There is no code path that deletes, moves, disables or rewrites anything it scans. It writes the reports you ask for and its own preferences.
 - **It makes no network requests.** No telemetry, no analytics, no update check.
-- **The privileged helper is minimal and optional.** It answers exactly two questions (Background Task Management and configuration profiles), only for LaunchAudit itself, and exits 30 seconds after its last use. If you would rather not install a background item, `sudo launchaudit scan` launches with privileges and doesn't require a helper.
+- **The privileged helper is minimal and optional.** It reads exactly four things (the Background Task Management database, configuration profiles, root's login-hook preferences, and crontabs), changes nothing, and exits when idle after a scan. Any local program can obtain those listings by running `launchaudit` once the helper is approved. If you would rather not install a background item, `sudo launchaudit scan` launches with privileges and doesn't require a helper.
 
 Verify a download before running it:
 
@@ -390,9 +413,9 @@ It scans the machine, prints a single summary line, and **exits non-zero if anyt
 
 | Flag | What it does |
 |------|--------------|
-| `--fail-on <level>` | Sets the threshold that fails the job: `low`, `medium`, `high`, or `critical` |
+| `--fail-on <level>` | Sets the threshold that fails the job: `informational`, `low`, `medium`, `high`, or `critical` |
 | `--quiet` | Prints one machine-readable line instead of a full report |
-| `sudo` | Lets the scan read root-only locations. Without it, some categories are skipped |
+| `sudo` | Lets the scan read root-only locations. Without it, some categories are incomplete |
 
 ### What the exit codes mean
 
@@ -401,30 +424,41 @@ It scans the machine, prints a single summary line, and **exits non-zero if anyt
 | `0` | Clean — nothing reached your threshold | Nothing. The job passes. |
 | `1` | A usage or file error, e.g. a typo'd flag | Check the command; the error is on stderr |
 | `2` | **Findings** at or above your threshold | Investigate the items — this is the signal you asked for |
-| `3` | **The scan was blind** — it lacked privileges to check everything | Add `sudo`, or accept reduced coverage |
+| `3` | **The scan was blind** — nothing reached your threshold, but a category lacked privileges, timed out, or could not be read | Read the errors in a full report; add `sudo` if privileges were missing |
+| `130` | **Interrupted** with Ctrl-C. What was found so far is still reported, marked as a partial scan | Run it again; a stopped gate proves nothing |
 
-Two things worth noting:
+Things worth noting:
 
 - **Exit `2` wins over `3`.** If the scan found something *and* wasn't complete, you get `2`.
-- **Exit codes `2` and `3` only happen when you pass `--fail-on`.** Without it, a successful scan is always `0`.
+- **Exit codes `2` and `3` only happen when you pass `--fail-on`.** Without it, a scan that finishes is always `0`.
+- **One malformed file is not blindness.** A broken plist is listed as an error, but launchd cannot load it either, so it does not cause exit `3`.
+- **Privacy protection counts as blindness.** On a Mac with browsers installed, grant the terminal or runner [Full Disk Access](#full-disk-access), or limit the scan with `--category`, or every run without findings ends in `3`.
+- **Exporting a partial report with `--fail-on`** gives `3` unless it already contains a finding.
+- **Display filters do not affect the gate.** `--fail-on` judges every item in the categories you selected with `--category` and `--group`. `--min-risk`, `--search`, `--unsigned-only` and `--third-party` only change what is shown. Apple's own software counts only with `--show-apple`, except that High and Critical items always count.
 
 ### Reading the summary line
 
 `--quiet` prints exactly one line:
 
 ```
-critical=0 high=2 medium=9 low=41 info=6 total=58 errors=1 skipped=1 root=1
+critical=0 high=2 medium=9 low=41 info=6 total=58 errors=1 skipped=1 root=1 partial=0 unsigned=1 badsig=0 unverified=12
 ```
 
 | Field | Meaning |
 |-------|---------|
 | `critical`, `high`, `medium`, `low`, `info` | Item counts per risk level |
 | `total` | Items reported after filters |
-| `errors` | Paths that could not be read |
-| `skipped` | Categories skipped for lack of privileges |
+| `errors` | Problems met while scanning, including malformed files |
+| `skipped` | Categories not fully scanned: no privileges, a timeout, or a failed read |
 | `root` | `1` if the scan ran with root, `0` if not |
+| `partial` | `1` if the scan was stopped before it finished |
+| `unsigned` | Items with no signature |
+| `badsig` | Items whose signature is modified, revoked or untrusted |
+| `unverified` | Items with nothing to verify, or whose signature could not be checked. Not counted as unsigned |
 
-`skipped` and `root` are the coverage signal. A line reading `critical=0 high=0 … skipped=4 root=0` is **not** a clean machine — it is a scan that never looked at four categories.
+New fields are added at the end of the line; read them by name.
+
+`skipped`, `partial` and `root` are the coverage signal. A line reading `critical=0 high=0 … skipped=4 root=0` is **not** a clean machine — it is a scan that never looked at four categories.
 
 ### A complete example
 
@@ -456,6 +490,8 @@ jobs:
           path: report.html
 ```
 
+The report is written with mode `0600` and handed to the user who ran `sudo`, so the upload step can read it without a `chown`.
+
 `sudo` in CI needs a passwordless sudoers entry for the runner user, or run the job as root.
 
 ### Machine-readable output
@@ -474,10 +510,15 @@ Report Generation:
 
 | Field | Why it matters |
 |-------|----------------|
-| `schemaVersion`, `toolVersion` | What produced the report, and which format it follows |
+| `schemaVersion`, `toolVersion` | What produced the report, and which format it follows (currently `3`; older reports still load) |
 | `ranAsRoot` | Whether the scan had full privileges |
 | `scannedCategories` | Which categories were covered |
+| `isPartial` | `true` when the scan was stopped early |
+| `errors[].lostCoverage` | `true` when something went unexamined, `false` for one malformed file |
 | `appliedFilters` | Any filters used |
+| `signingInfo.status` (per item) | `valid`, `adHoc`, `unsigned`, `invalid`, `revoked`, `untrusted`, or why there is no verdict: `unreadable`, `notRegularFile`, `timedOut`, `notFound` |
+| `signingInfo.notarization` (per item) | `notarized`, `notNotarized`, `unknownOffline`, `appStore` or `notApplicable` |
+| `signingInfo.claimedTeamIdentifier` (per item) | A team ID the signature claims but does not prove |
 | `stableID` (per item) | A content-based ID that stays the same across scans so two reports can be compared |
 
 Save a report today and diff it next week to see what changed:
@@ -501,19 +542,22 @@ diff <(jq -S '[.items[].stableID] | sort' baseline.json) \
 ## Troubleshooting
 
 **`brew install --cask launchaudit` fails with a checksum mismatch.**
-The cask is generated when a release is published. If you see a placeholder hash, no release has been published yet — download from the Releases page instead.
+The cask is updated when a release is published. If you see a placeholder hash, no release has been published yet — download from the Releases page instead.
 
 **The app says a category "could not be fully scanned".**
-That category needs administrator privileges. Approve the helper in System Settings → General → Login Items & Extensions, or run `sudo launchaudit scan`. This message means the tool could not look.
+The tool could not look at all of it; the message says why. For missing privileges, approve the helper in System Settings → General → Login Items & Extensions or run `sudo launchaudit scan`. For browser extensions, grant [Full Disk Access](#full-disk-access).
 
-**"Could not query System Events for login items."**
-macOS denied the Automation prompt. Grant access in System Settings → Privacy & Security → Automation, or ignore it: Background Task Management covers the same ground on macOS 13+ and the CLI skips this check entirely.
+**"Not allowed to query System Events" or "timed out waiting for permission".**
+In the first case macOS denied Automation access; in the second its prompt was still waiting for an answer. Grant access in System Settings → Privacy & Security → Automation, or ignore it: Background Task Management is the authoritative source for login items, and the CLI skips this check entirely.
 
 **The helper never appears in System Settings.**
 Helper registration requires the app to be signed and notarized. A locally built, unsigned copy cannot register one, and its helper will refuse connections by design. Use `sudo launchaudit scan` with local builds.
 
 **Everything shows as "Not verified".**
-That is a third state, distinct from unsigned: the signature could not be checked. It usually means the file is unreadable at your privilege level.
+That is a third state, distinct from unsigned: the signature could not be checked. It usually means there is no code to check (a shell profile, a configuration file), or that the file is missing or unreadable at your privilege level.
+
+**A tool from a known developer shows "notarization not confirmed offline".**
+Normal for standalone executables such as daemons and command-line tools: they cannot carry their notarization ticket, and LaunchAudit does not go online to ask. To ask Apple's servers yourself, run `codesign -vvvv -R="notarized" --check-notarization <path>`.
 
 ---
 
@@ -543,10 +587,10 @@ LaunchAudit uses [XcodeGen](https://github.com/yonaskolb/XcodeGen) to generate t
 brew install xcodegen
 
 # 2. Clone the repository
-git clone https://github.com/user/LaunchAudit.git
+git clone https://github.com/Shmoopi/LaunchAudit.git
 cd LaunchAudit
 
-# 3. Generate the Xcode project
+# 3. Generate the Xcode project (repeat whenever files are added or project.yml changes)
 xcodegen generate
 
 # 4. Open in Xcode
@@ -556,6 +600,8 @@ open LaunchAudit.xcodeproj
 ```
 
 ### Command-Line Build
+
+Run `xcodegen generate` first, here and before running the tests.
 
 ```bash
 xcodebuild -project LaunchAudit.xcodeproj \
@@ -587,6 +633,7 @@ LaunchAudit/
 │   │   └── ContentView.swift
 │   ├── CLI/
 │   │   ├── CLI.swift            # Argument parser, command dispatch, scan runner
+│   │   ├── OutputWriter.swift   # Report files: permissions, ownership, stdout
 │   │   └── Terminal.swift       # ANSI formatting, structured output, help text
 │   ├── Views/                   # Dashboard, Sidebar, ItemList, Detail, Export, Welcome
 │   ├── ViewModels/              # ScanViewModel
@@ -606,8 +653,12 @@ LaunchAudit/
 │   └── Info.plist
 │
 ├── LaunchAuditTests/            # Unit tests
+│   ├── AnalysisTests/
+│   ├── CLITests/
+│   ├── CoordinationTests/
+│   ├── ExportTests/
 │   ├── ScannerTests/
-│   └── AnalysisTests/
+│   └── UtilityTests/
 │
 ├── Casks/
 │   └── launchaudit.rb           # Homebrew cask formula
@@ -642,7 +693,7 @@ xcodegen generate && open LaunchAudit.xcodeproj
 1. Create a new file in `LaunchAuditKit/Scanners/`
 2. Implement the `PersistenceScanner` protocol
 3. Add a case to `PersistenceCategory`
-4. Register the scanner in `ScanCoordinator.scanners`
+4. Register the scanner in `ScanCoordinator.defaultScanners()`
 5. Add unit tests in `LaunchAuditTests/ScannerTests/`
 
 ### Code Style

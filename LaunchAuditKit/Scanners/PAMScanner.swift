@@ -32,9 +32,12 @@ public struct PAMScanner: PersistenceScanner {
         return false
     }
 
-    /// Standard system directory where PAM .so modules live on macOS.
+    /// The only directory Apple ships modules in. It is on the sealed system volume.
+    private static let appleModuleDirectory = "/usr/lib/pam"
+
+    /// Directories PAM modules are loaded from.
     private static let moduleSearchDirs = [
-        "/usr/lib/pam",
+        appleModuleDirectory,
         "/usr/local/lib/pam",
     ]
 
@@ -65,27 +68,8 @@ public struct PAMScanner: PersistenceScanner {
             }
 
             let timestamps = PathUtilities.timestamps(for: configPath)
-            var referencedModules: [(name: String, path: String?)] = []
-            var nonStandardModules: [String] = []
-
-            for line in content.components(separatedBy: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
-
-                // PAM lines: type control module-path [module-arguments]
-                let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-                guard parts.count >= 3 else { continue }
-
-                let modulePath = parts[2]
-                let moduleName = (modulePath as NSString).lastPathComponent
-
-                let resolvedPath = Self.resolveModulePath(modulePath)
-                referencedModules.append((name: moduleName, path: resolvedPath))
-
-                if !Self.isAppleModule(moduleName) {
-                    nonStandardModules.append(moduleName)
-                }
-            }
+            let findings = Self.analyze(content)
+            let nonStandardModules = findings.nonStandardModules
 
             var riskLevel: RiskLevel = .informational
             var riskReasons: [String] = []
@@ -94,9 +78,16 @@ public struct PAMScanner: PersistenceScanner {
             if !nonStandardModules.isEmpty {
                 riskLevel = .high
                 riskReasons.append("Non-standard PAM modules: \(nonStandardModules.joined(separator: ", "))")
-            } else {
+            } else if findings.authenticationBypasses.isEmpty {
                 riskMitigations.append(
                     "Every module referenced here ships with macOS"
+                )
+            }
+
+            for line in findings.authenticationBypasses {
+                riskLevel = .high
+                riskReasons.append(
+                    "Accepts any password: pam_permit is sufficient for authentication (\(line))"
                 )
             }
 
@@ -121,29 +112,26 @@ public struct PAMScanner: PersistenceScanner {
                 timestamps: timestamps,
                 rawMetadata: [
                     "ConfigName": .string(name),
-                    "ReferencedModules": .array(referencedModules.map { .string($0.name) }),
+                    "ReferencedModules": .array(findings.modules.map { .string($0) }),
+                    "IncludedConfigs": .array(findings.includes.map { .string($0) }),
                     "NonStandardModules": .array(nonStandardModules.map { .string($0) }),
                 ]
             ))
         }
 
         // --- Phase 2: Scan actual .so module binaries ---
-        var seenModules: Set<String> = []
-
         for dir in Self.moduleSearchDirs {
             let (allFiles, moduleErrors) = entries(in: dir)
             outcome.errors += moduleErrors
             let files = allFiles.filter {
-                $0.hasSuffix(".so") || $0.hasSuffix(".so.2") || $0.hasSuffix(".so.1")
+                let name = ($0 as NSString).lastPathComponent
+                return name.hasSuffix(".so") || name.contains(".so.")
             }
 
             for modulePath in files {
                 let moduleName = (modulePath as NSString).lastPathComponent
-                guard !seenModules.contains(moduleName) else { continue }
-                seenModules.insert(moduleName)
-
                 let timestamps = PathUtilities.timestamps(for: modulePath)
-                let isKnownApple = Self.isAppleModule(moduleName)
+                let isKnownApple = Self.isAppleModulePath(modulePath)
 
                 // For modules in /usr/lib/pam (SIP-protected), Apple modules
                 // are on the sealed system volume.  Non-standard ones are notable.
@@ -158,7 +146,7 @@ public struct PAMScanner: PersistenceScanner {
                     category: category,
                     name: moduleName,
                     label: moduleName,
-                    configPath: nil,
+                    configPath: modulePath,
                     executablePath: modulePath,
                     isEnabled: true,
                     runContext: .triggered,
@@ -179,15 +167,133 @@ public struct PAMScanner: PersistenceScanner {
         return outcome
     }
 
-    /// Resolve a module path reference from a PAM config to an absolute path.
-    /// PAM configs may use bare names ("pam_deny.so") or absolute paths.
-    private static func resolveModulePath(_ modulePath: String) -> String? {
-        if modulePath.hasPrefix("/") {
-            return PathUtilities.exists(modulePath) ? modulePath : nil
+    // MARK: - Parsing
+
+    /// One rule from a pam.d file.
+    struct Rule: Equatable {
+        let facility: String
+        /// Lowercased; a bracketed control keeps its brackets.
+        let control: String
+        /// The module, or the config file name for `include` and `substack`.
+        let target: String
+        let line: String
+
+        /// `include` and `substack` name another pam.d file, not a module.
+        var isInclude: Bool { control == "include" || control == "substack" }
+
+        /// Whether success here ends the stack without asking anything else.
+        var grantsOnSuccess: Bool {
+            if control == "sufficient" { return true }
+            guard control.hasPrefix("[") else { return false }
+            return control.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                .split(whereSeparator: \.isWhitespace)
+                .contains { pair in
+                    let parts = pair.split(separator: "=")
+                    guard parts.count == 2, parts[0] == "success" || parts[0] == "default" else {
+                        return false
+                    }
+                    // A number jumps over that many rules, typically a `pam_deny`.
+                    return parts[1] == "done" || (Int(parts[1]) ?? 0) > 0
+                }
         }
-        for dir in moduleSearchDirs {
-            let full = (dir as NSString).appendingPathComponent(modulePath)
-            if PathUtilities.exists(full) { return full }
+    }
+
+    struct Findings {
+        var modules: [String] = []
+        var includes: [String] = []
+        var nonStandardModules: [String] = []
+        /// Rules that let anyone authenticate.
+        var authenticationBypasses: [String] = []
+    }
+
+    /// Parse `facility control target [arguments]` lines. A control in brackets,
+    /// such as `[success=1 default=ignore]`, contains spaces.
+    static func parseRules(_ content: String) -> [Rule] {
+        content
+            .replacingOccurrences(of: "\\\n", with: " ")
+            .components(separatedBy: .newlines)
+            .compactMap { rawLine in
+                let line = rawLine.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
+                var rest = Substring(line)
+
+                func take(until isEnd: (Character) -> Bool, inclusive: Bool = false) -> String {
+                    var field = String(rest.prefix { !isEnd($0) })
+                    rest = rest.dropFirst(field.count)
+                    if inclusive, let end = rest.first {
+                        field.append(end)
+                        rest = rest.dropFirst()
+                    }
+                    rest = rest.drop(while: \.isWhitespace)
+                    return field
+                }
+
+                let facility = take(until: \.isWhitespace)
+                let control = rest.hasPrefix("[")
+                    ? take(until: { $0 == "]" }, inclusive: true)
+                    : take(until: \.isWhitespace)
+                let target = take(until: \.isWhitespace)
+                guard !facility.isEmpty, !control.isEmpty, !target.isEmpty else { return nil }
+                return Rule(
+                    facility: facility.lowercased(), control: control.lowercased(),
+                    target: target, line: line
+                )
+            }
+    }
+
+    /// Classify every rule in a config.
+    ///
+    /// - Parameter fileExists: injectable so tests do not depend on the host.
+    static func analyze(
+        _ content: String,
+        fileExists: (String) -> Bool = PathUtilities.exists
+    ) -> Findings {
+        var findings = Findings()
+        for rule in parseRules(content) {
+            if rule.isInclude {
+                findings.includes.append(rule.target)
+                continue
+            }
+            let name = (rule.target as NSString).lastPathComponent
+            findings.modules.append(name)
+
+            let resolved = resolveModulePath(rule.target, fileExists: fileExists)
+            if !(resolved.map(isAppleModulePath) ?? false) {
+                // Show the full path when there is one: the name alone can be a
+                // perfect imitation of Apple's.
+                let shown = rule.target.hasPrefix("/") ? rule.target : (resolved ?? name)
+                if !findings.nonStandardModules.contains(shown) {
+                    findings.nonStandardModules.append(shown)
+                }
+            }
+            if rule.facility.hasSuffix("auth"), rule.grantsOnSuccess,
+               name == "pam_permit.so" || name.hasPrefix("pam_permit.so.") {
+                findings.authenticationBypasses.append(rule.line)
+            }
+        }
+        return findings
+    }
+
+    /// Whether a resolved module is Apple's. The name alone proves nothing:
+    /// `/tmp/pam_permit.so` is called whatever its author liked.
+    static func isAppleModulePath(_ path: String) -> Bool {
+        let resolved = URL(fileURLWithPath: path).standardized.path as NSString
+        return resolved.deletingLastPathComponent == appleModuleDirectory
+            && isAppleModule(resolved.lastPathComponent)
+    }
+
+    /// Resolve a module reference to the file that would be loaded, or nil when no
+    /// such file exists. Configs name `pam_tid.so`; the file is `pam_tid.so.2`.
+    static func resolveModulePath(
+        _ module: String,
+        fileExists: (String) -> Bool = PathUtilities.exists
+    ) -> String? {
+        let bases = module.hasPrefix("/")
+            ? [module]
+            : moduleSearchDirs.map { ($0 as NSString).appendingPathComponent(module) }
+        for base in bases {
+            for candidate in [base, base + ".2", base + ".1"] where fileExists(candidate) {
+                return candidate
+            }
         }
         return nil
     }

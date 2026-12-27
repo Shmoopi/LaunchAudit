@@ -1,13 +1,15 @@
 import SwiftUI
 
 struct LaunchAuditApp: App {
-    @StateObject private var scanViewModel = ScanViewModel()
-    @Environment(\.openURL) private var openURL
+    @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
+    @State private var viewModel = ScanViewModel()
 
     var body: some Scene {
-        WindowGroup {
+        // One window. With a `WindowGroup`, ⌘N opened more that all shared this
+        // view model: filters were mirrored, and Export put a sheet on each.
+        Window("LaunchAudit", id: "main") {
             ContentView()
-                .environmentObject(scanViewModel)
+                .environment(viewModel)
         }
         .windowStyle(.titleBar)
         .defaultSize(width: 1200, height: 800)
@@ -15,73 +17,108 @@ struct LaunchAuditApp: App {
         // instead of pinning the content view to 900×600, which fought them.
         .windowResizability(.contentMinSize)
         .commands {
-            CommandGroup(after: .newItem) {
-                Button("New Scan") {
-                    scanViewModel.startScanTask()
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                // The toolbar and banner buttons were disabled during a scan but
-                // this one was not, so ⌘R could start a second concurrent scan.
-                .disabled(scanViewModel.isScanning)
+            // Views rather than inline buttons, so each menu section tracks only
+            // the view-model properties it reads.
+            CommandGroup(replacing: .newItem) { ScanCommands(viewModel: viewModel) }
+            CommandGroup(replacing: .importExport) { ExportCommands(viewModel: viewModel) }
+            CommandGroup(after: .appInfo) { HelperCommands(viewModel: viewModel) }
+            CommandGroup(replacing: .textEditing) {
+                Button("Find…") { viewModel.focusSearch() }
+                    .keyboardShortcut("f", modifiers: .command)
+            }
+            CommandGroup(after: .sidebar) { ViewCommands(viewModel: viewModel) }
+            CommandGroup(replacing: .help) { HelpCommands(viewModel: viewModel) }
+        }
+    }
+}
 
-                Button("Cancel Scan") {
-                    scanViewModel.cancelScan()
-                }
-                .keyboardShortcut(".", modifiers: .command)
-                .disabled(!scanViewModel.isScanning)
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// The app is its one window: nothing runs in the background, and with the
+    /// window closed there would be only a menu bar left. Closing it quits.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
 
-                Divider()
+// MARK: - Menus
 
-                // Set the format *before* presenting the sheet. The previous order
-                // showed the sheet first, so the presentation could be evaluated
-                // against the previous format.
-                Button("Export as JSON…") {
-                    scanViewModel.exportFormat = .json
-                    scanViewModel.showExportSheet = true
-                }
+private struct ScanCommands: View {
+    let viewModel: ScanViewModel
+
+    var body: some View {
+        Button("New Scan") { viewModel.startScan() }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(viewModel.isScanning)
+        Button("Stop Scan") { viewModel.cancelScan() }
+            .keyboardShortcut(".", modifiers: .command)
+            .disabled(!viewModel.isScanning || viewModel.isCancelling)
+    }
+}
+
+private struct ExportCommands: View {
+    let viewModel: ScanViewModel
+
+    var body: some View {
+        Group {
+            Button("Export as JSON…") { viewModel.presentExport(format: .json) }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(scanViewModel.lastResult == nil)
+            Button("Export as CSV…") { viewModel.presentExport(format: .csv) }
+            Button("Export as HTML Report…") { viewModel.presentExport(format: .html) }
+        }
+        .disabled(viewModel.lastResult == nil)
+    }
+}
 
-                Button("Export as CSV…") {
-                    scanViewModel.exportFormat = .csv
-                    scanViewModel.showExportSheet = true
-                }
-                .disabled(scanViewModel.lastResult == nil)
+private struct HelperCommands: View {
+    let viewModel: ScanViewModel
 
-                Button("Export as HTML Report…") {
-                    scanViewModel.exportFormat = .html
-                    scanViewModel.showExportSheet = true
-                }
-                .disabled(scanViewModel.lastResult == nil)
-            }
+    var body: some View {
+        if viewModel.privilegeStatus == .notInstalled || viewModel.privilegeStatus == .unknown {
+            Button("Turn On Privileged Helper…") { viewModel.isConfirmingHelperInstall = true }
+                .disabled(viewModel.isScanning)
+        } else {
+            Button("Remove Privileged Helper…") { viewModel.isConfirmingHelperRemoval = true }
+                .disabled(!viewModel.canRemoveHelper)
+        }
+    }
+}
 
-            CommandGroup(after: .sidebar) {
-                Toggle("Hide Apple System Items", isOn: $scanViewModel.hideAppleSigned)
-                    .keyboardShortcut("h", modifiers: [.command, .shift])
-                Toggle("Hide Empty Categories", isOn: $scanViewModel.hideEmptyCategories)
-                Divider()
-                Button("Clear All Filters") { scanViewModel.clearFilters() }
-                    .disabled(!scanViewModel.hasActiveFilters)
-            }
+private struct ViewCommands: View {
+    @Bindable var viewModel: ScanViewModel
 
-            // The app previously had no Help menu at all, and everything explaining
-            // what it does, what it reads and why it wants privileges lived in a
-            // one-time welcome sheet that could never be reopened.
-            CommandGroup(replacing: .help) {
-                Button("LaunchAudit Help") {
-                    openURL(URL(string: "https://github.com/shmoopi/LaunchAudit#readme")!)
-                }
-                Button("Show Welcome Screen") {
-                    UserDefaults.standard.set(false, forKey: "hasSeenWelcome")
-                }
-                Divider()
-                Button("Open Login Items & Extensions Settings") {
-                    scanViewModel.openLoginItemsSettings()
-                }
-                Button("Report an Issue") {
-                    openURL(URL(string: "https://github.com/shmoopi/LaunchAudit/issues/new/choose")!)
-                }
-            }
+    var body: some View {
+        Button("Dashboard") { viewModel.sidebarSelection = .dashboard }
+            .keyboardShortcut("1", modifiers: .command)
+        Button("All Items") { viewModel.sidebarSelection = .allItems }
+            .keyboardShortcut("2", modifiers: .command)
+        Button(viewModel.isInspectorPresented ? "Hide Inspector" : "Show Inspector") {
+            viewModel.isInspectorPresented.toggle()
+        }
+        .keyboardShortcut("i", modifiers: [.command, .option])
+
+        Divider()
+
+        Toggle("Hide Apple System Items", isOn: $viewModel.filter.hideApple)
+            .keyboardShortcut("h", modifiers: [.command, .shift])
+        Toggle("Hide Empty Categories", isOn: $viewModel.hideEmptyCategories)
+        Button("Clear All Filters") { viewModel.clearFilters() }
+            .disabled(!viewModel.hasActiveFilters)
+
+        Divider()
+    }
+}
+
+private struct HelpCommands: View {
+    let viewModel: ScanViewModel
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Button("LaunchAudit Help") {
+            openURL(URL(string: "https://github.com/shmoopi/LaunchAudit#readme")!)
+        }
+        Button("Show Welcome Screen") { viewModel.isWelcomePresented = true }
+        Divider()
+        Button("Open Login Items & Extensions Settings") { viewModel.openLoginItemsSettings() }
+        Button("Report an Issue") {
+            openURL(URL(string: "https://github.com/shmoopi/LaunchAudit/issues/new/choose")!)
         }
     }
 }

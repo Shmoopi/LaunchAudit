@@ -73,23 +73,126 @@ public enum SafeRead {
     /// replace**, followed by a scan running as root, pointing at a file that user
     /// could not otherwise read. That case is refused; ordinary system symlinks are
     /// not.
+    ///
+    /// *Every* component counts, not only the last: `~/Library/LaunchAgents` can
+    /// itself be the link. A link that stays inside the same home directory is
+    /// allowed, since dotfile managers do that and it reveals nothing the user
+    /// could not already place there.
     public static func data(
         atPath path: String,
         maxBytes: Int = defaultMaxBytes
     ) throws -> Data {
-        var linkInfo = stat()
-        if getuid() == 0,
-           lstat(path, &linkInfo) == 0,
-           (linkInfo.st_mode & S_IFMT) == S_IFLNK,
-           isAttackerControlledLocation(path) {
-            throw Failure.unsafeSymlink(path: path)
-        }
+        try data(atPath: path, maxBytes: maxBytes, isPrivileged: getuid() == 0)
+    }
 
+    /// `isPrivileged` is a parameter so the root-only rules can be tested.
+    static func data(
+        atPath path: String,
+        maxBytes: Int = defaultMaxBytes,
+        isPrivileged: Bool
+    ) throws -> Data {
         // O_NONBLOCK: a FIFO opens immediately instead of blocking for a writer.
-        let fd = open(path, O_RDONLY | O_NONBLOCK)
+        let fd = isPrivileged && isAttackerControlledLocation(path)
+            ? try openWithoutRedirection(path)
+            : open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw Failure.cannotOpen(path: path, errno: errno) }
         defer { close(fd) }
+        return try contents(of: fd, path: path, maxBytes: maxBytes)
+    }
 
+    /// Read a file only if the place it really lives satisfies `isAllowed`.
+    ///
+    /// For the privileged helper. No symlink is followed anywhere in the path, and
+    /// the location is checked on the *open descriptor*, so there is no moment
+    /// between the check and the read in which the file could be swapped.
+    static func data(
+        atPath path: String,
+        maxBytes: Int = defaultMaxBytes,
+        whereRealPath isAllowed: (String) -> Bool
+    ) throws -> Data {
+        let fd = open(canonicalPrefix(path), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw Failure.cannotOpen(path: path, errno: errno) }
+        defer { close(fd) }
+        guard let actual = realPath(of: fd), isAllowed(actual) else {
+            throw Failure.unsafeSymlink(path: path)
+        }
+        return try contents(of: fd, path: path, maxBytes: maxBytes)
+    }
+
+    /// Names in a directory, with the same guarantees as the `whereRealPath` read.
+    static func directoryEntries(
+        atPath path: String,
+        whereRealPath isAllowed: (String) -> Bool
+    ) throws -> [String] {
+        let fd = open(canonicalPrefix(path), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw Failure.cannotOpen(path: path, errno: errno) }
+        guard let actual = realPath(of: fd), isAllowed(actual) else {
+            close(fd)
+            throw Failure.unsafeSymlink(path: path)
+        }
+        guard let directory = fdopendir(fd) else {
+            let code = errno
+            close(fd)
+            throw Failure.cannotOpen(path: path, errno: code)
+        }
+        defer { closedir(directory) } // also closes fd
+
+        var names: [String] = []
+        while let entry = readdir(directory) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if !name.hasPrefix(".") { names.append(name) }
+        }
+        return names.sorted()
+    }
+
+    /// Open a path a user controls while running as root.
+    private static func openWithoutRedirection(_ path: String) throws -> Int32 {
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY
+        let fd = open(canonicalPrefix(path), flags)
+        guard fd < 0, errno == ELOOP else { return fd }
+
+        // There is a link somewhere. Resolve it, and accept the result only inside
+        // the same home. The second open refuses links again, so changing one in
+        // the meantime fails instead of redirecting the read.
+        guard let home = homeDirectory(containing: path), let resolved = realpath(path, nil) else {
+            throw Failure.unsafeSymlink(path: path)
+        }
+        defer { free(resolved) }
+        let target = String(cString: resolved)
+        guard target.hasPrefix(home + "/") else { throw Failure.unsafeSymlink(path: path) }
+        let second = open(target, flags)
+        if second < 0, errno == ELOOP { throw Failure.unsafeSymlink(path: path) }
+        return second
+    }
+
+    /// `/Users/<name>`, excluding the shared directory anyone can write to.
+    private static func homeDirectory(containing path: String) -> String? {
+        let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: true)
+        guard path.hasPrefix("/Users/"), parts.count == 3, parts[1] != "Shared",
+              parts[1] != "..", parts[1] != "." else { return nil }
+        return "/Users/" + parts[1]
+    }
+
+    /// `/var`, `/tmp` and `/etc` are symlinks macOS itself ships. Spell them out so
+    /// that refusing every link does not refuse these.
+    private static func canonicalPrefix(_ path: String) -> String {
+        for prefix in ["/var/", "/tmp/", "/etc/"] where path.hasPrefix(prefix) {
+            return "/private" + path
+        }
+        return path
+    }
+
+    private static func realPath(of fd: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
+        guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    private static func contents(of fd: Int32, path: String, maxBytes: Int) throws -> Data {
         var st = stat()
         guard fstat(fd, &st) == 0 else {
             throw Failure.cannotOpen(path: path, errno: errno)
@@ -135,7 +238,8 @@ public enum SafeRead {
 
     /// Whether a path sits somewhere a non-root user could have planted it.
     ///
-    /// Anything inside a home directory or a world-writable directory qualifies.
+    /// Anything inside a home directory or a world-writable directory qualifies,
+    /// as does a directory owned by a user, such as a Homebrew prefix.
     /// Apple-owned, SIP-protected locations do not — macOS ships symlinks there
     /// itself, and an unprivileged user cannot create them.
     private static func isAttackerControlledLocation(_ path: String) -> Bool {
@@ -154,7 +258,7 @@ public enum SafeRead {
         let directory = (path as NSString).deletingLastPathComponent
         var st = stat()
         guard !directory.isEmpty, stat(directory, &st) == 0 else { return false }
-        return (st.st_mode & S_IWOTH) != 0
+        return (st.st_mode & S_IWOTH) != 0 || st.st_uid >= 500
     }
 
     /// Byte size of a regular file without reading it.

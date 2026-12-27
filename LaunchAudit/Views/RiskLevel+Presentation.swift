@@ -30,6 +30,51 @@ extension RiskLevel {
         }
     }
 
+    /// Color for a bare glyph or text on a window, card or sidebar background.
+    ///
+    /// Not `color`, which is a fill for `onColor` text: used bare, its yellow was
+    /// about 1.5:1 on white and its red about 2.5:1 on a dark sidebar. Every
+    /// variant here clears 4.5:1 on the backgrounds the app draws on; see
+    /// `RiskPaletteTests`.
+    var glyphColor: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [
+                .aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
+            ])
+            let rgb = self.glyphRGB(
+                dark: match == .darkAqua || match == .accessibilityHighContrastDarkAqua,
+                highContrast: match == .accessibilityHighContrastAqua
+                    || match == .accessibilityHighContrastDarkAqua
+            )
+            return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+        })
+    }
+
+    func glyphRGB(dark: Bool, highContrast: Bool) -> (red: Double, green: Double, blue: Double) {
+        switch (self, dark, highContrast) {
+        case (.critical, false, false): return (0.72, 0.11, 0.11)
+        case (.critical, false, true): return (0.55, 0.00, 0.00)
+        case (.critical, true, false): return (1.00, 0.54, 0.50)
+        case (.critical, true, true): return (1.00, 0.73, 0.71)
+        case (.high, false, false): return (0.62, 0.31, 0.00)
+        case (.high, false, true): return (0.45, 0.21, 0.00)
+        case (.high, true, false): return (1.00, 0.64, 0.30)
+        case (.high, true, true): return (1.00, 0.76, 0.52)
+        case (.medium, false, false): return (0.48, 0.36, 0.00)
+        case (.medium, false, true): return (0.34, 0.25, 0.00)
+        case (.medium, true, false): return (1.00, 0.84, 0.30)
+        case (.medium, true, true): return (1.00, 0.91, 0.55)
+        case (.low, false, false): return (0.10, 0.44, 0.17)
+        case (.low, false, true): return (0.03, 0.31, 0.09)
+        case (.low, true, false): return (0.42, 0.83, 0.47)
+        case (.low, true, true): return (0.62, 0.93, 0.66)
+        case (.informational, false, false): return (0.37, 0.37, 0.39)
+        case (.informational, false, true): return (0.24, 0.24, 0.26)
+        case (.informational, true, false): return (0.70, 0.70, 0.72)
+        case (.informational, true, true): return (0.85, 0.85, 0.87)
+        }
+    }
+
     /// A distinct glyph per level.
     ///
     /// Risk must not be encoded by hue alone: the sidebar's colored dots are
@@ -83,11 +128,15 @@ struct RiskBadge: View {
 /// glyph carries the meaning rather than the color.
 struct RiskIndicator: View {
     let level: RiskLevel
+    /// Increased inside a selected row, whose accent-colored background none of
+    /// the glyph colors was chosen for.
+    @Environment(\.backgroundProminence) private var backgroundProminence
 
     var body: some View {
         Image(systemName: level.sfSymbol)
             .font(.caption2)
-            .foregroundStyle(level.color)
+            .foregroundStyle(backgroundProminence == .increased
+                             ? AnyShapeStyle(.primary) : AnyShapeStyle(level.glyphColor))
             .accessibilityLabel(level.accessibilityDescription)
     }
 }

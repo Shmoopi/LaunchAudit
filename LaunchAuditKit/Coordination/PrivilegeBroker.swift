@@ -28,7 +28,7 @@ public actor PrivilegeBroker {
     /// do never appears.
     @discardableResult
     public func installHelperIfNeeded() async throws -> SMAppService.Status {
-        let service = SMAppService.daemon(plistName: "net.shmoopi.launchaudit.helper.plist")
+        let service = SMAppService.daemon(plistName: HelperConstants.daemonPlistName)
 
         switch service.status {
         case .notRegistered, .notFound:
@@ -51,7 +51,26 @@ public actor PrivilegeBroker {
 
     /// Current helper status, without attempting registration.
     public func currentStatus() -> SMAppService.Status {
-        SMAppService.daemon(plistName: "net.shmoopi.launchaudit.helper.plist").status
+        SMAppService.daemon(plistName: HelperConstants.daemonPlistName).status
+    }
+
+    /// Remove the privileged helper: disconnect, stop the daemon and withdraw its
+    /// registration. Returns the resulting status, `.notRegistered` on success.
+    ///
+    /// Approval is withdrawn too, so installing it again prompts again. Note that
+    /// `installHelperIfNeeded()` registers it again, so a caller that scans after
+    /// this must remember that the user asked for removal.
+    @discardableResult
+    public func unregisterHelper() async throws -> SMAppService.Status {
+        disconnect()
+        let service = SMAppService.daemon(plistName: HelperConstants.daemonPlistName)
+        switch service.status {
+        case .notRegistered, .notFound:
+            break
+        default:
+            try await service.unregister()
+        }
+        return service.status
     }
 
     // MARK: - Connection
@@ -62,20 +81,34 @@ public actor PrivilegeBroker {
         if let existing = connection {
             conn = existing
         } else {
+            // Authenticate the helper as strictly as it authenticates us. What it
+            // returns ends up in a security report, so it matters who is answering.
+            // Without a team identifier there is nothing to check against, and the
+            // helper would refuse such a build anyway.
+            guard let requirement = HelperTrust.requirement(
+                forPeer: HelperConstants.helperBundleID
+            ) else {
+                throw PrivilegeBrokerError.operationFailed(
+                    "this build has no developer signature, so it cannot use the helper"
+                )
+            }
             let new = NSXPCConnection(
                 machServiceName: HelperConstants.machServiceName, options: .privileged
             )
+            new.setCodeSigningRequirement(requirement)
             new.remoteObjectInterface = NSXPCInterface(with: LaunchAuditHelperProtocol.self)
 
             // Drop the cached connection when it dies, so the next call reconnects.
             // Previously the connection was cached forever with no invalidation
             // handler, so once the helper exited every later call failed silently
             // against a dead proxy.
+            // Identified, so that a late callback from an old connection cannot
+            // discard the one that replaced it.
+            let id = ObjectIdentifier(new)
             let clear: @Sendable () -> Void = { [weak self] in
-                Task { await self?.clearConnection() }
+                Task { await self?.clearConnection(id) }
             }
             new.invalidationHandler = clear
-            new.interruptionHandler = clear
 
             new.resume()
             connection = new
@@ -129,11 +162,13 @@ public actor PrivilegeBroker {
         }
     }
 
-    private func clearConnection() {
-        connection = nil
+    private func clearConnection(_ id: ObjectIdentifier) {
+        if let connection, ObjectIdentifier(connection) == id { self.connection = nil }
     }
 
-    /// Disconnect from the helper.
+    /// Disconnect from the helper. The helper exits 30 seconds after its last
+    /// connection closes, so this is what lets it stop while the app stays open.
+    /// `ScanCoordinator` calls it when a scan ends.
     public func disconnect() {
         connection?.invalidate()
         connection = nil
@@ -155,34 +190,25 @@ public actor PrivilegeBroker {
         }
     }
 
-    /// Run `kmutil showloaded` as root.
-    public func listLoadedKexts() async throws -> String {
-        try await withText { helper, completion in
-            helper.listLoadedKexts(reply: completion)
-        }
-    }
-
-    /// Read a file from one of the helper's allowlisted directories.
-    public func readFile(atPath path: String) async throws -> Data {
+    /// Contents of a file on the helper's allowlist, or `nil` if it does not exist.
+    public func readFile(atPath path: String) async throws -> Data? {
         try await call { helper, resume in
             helper.readFileContents(atPath: path) { data, errorMessage in
-                if let data {
-                    resume(.success(data))
+                if let errorMessage, data == nil {
+                    resume(.failure(PrivilegeBrokerError.operationFailed(errorMessage)))
                 } else {
-                    resume(.failure(PrivilegeBrokerError.operationFailed(
-                        errorMessage ?? "helper returned no data"
-                    )))
+                    resume(.success(data))
                 }
             }
         }
     }
 
-    /// Read every plist in one of the helper's allowlisted directories.
-    public func readPlists(inDirectory path: String) async throws -> [Data] {
+    /// Names of the accounts that have a crontab.
+    public func listCrontabs() async throws -> [String] {
         try await call { helper, resume in
-            helper.readPlistFiles(inDirectory: path) { plists, errorMessage in
-                if let plists {
-                    resume(.success(plists))
+            helper.listCrontabs { names, errorMessage in
+                if let names {
+                    resume(.success(names))
                 } else {
                     resume(.failure(PrivilegeBrokerError.operationFailed(
                         errorMessage ?? "helper returned no data"
@@ -222,12 +248,12 @@ public actor PrivilegeBroker {
         let helper = try proxy()
         let handler = currentErrorHandler
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let once = ContinuationGuard()
+        let once = ContinuationGuard<T>()
+        return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            once.install(continuation)
             let resume: @Sendable (Result<T, Error>) -> Void = { result in
-                guard once.claim() else { return }
-                handler?.clear()
-                continuation.resume(with: result)
+                if once.resume(with: result) { handler?.clear() }
             }
 
             handler?.setHandler { error in
@@ -236,28 +262,67 @@ public actor PrivilegeBroker {
                 )))
             }
 
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            // Cancelled as soon as there is an answer. Left alone, every call kept
+            // a task asleep for the full timeout.
+            once.setTimeout(Task {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                } catch { return }
                 resume(.failure(PrivilegeBrokerError.operationFailed(
                     "helper did not respond within \(Int(timeout))s"
                 )))
-            }
+            })
 
             body(helper, resume)
+        }
+        } onCancel: {
+            once.resume(with: .failure(CancellationError()))
         }
     }
 }
 
-/// One-shot guard for a checked continuation driven by an XPC reply block.
-private final class ContinuationGuard: @unchecked Sendable {
+/// Resumes a checked continuation exactly once, whichever of the reply, the
+/// timeout, a transport failure or cancellation comes first. Cancellation can
+/// arrive before the continuation exists, so an early result is kept for it.
+final class ContinuationGuard<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var used = false
+    private var continuation: CheckedContinuation<T, Error>?
+    private var result: Result<T, Error>?
+    private var timeout: Task<Void, Never>?
 
-    func claim() -> Bool {
+    func install(_ continuation: CheckedContinuation<T, Error>) {
         lock.lock()
-        defer { lock.unlock() }
-        guard !used else { return false }
-        used = true
+        let early = result
+        if early == nil { self.continuation = continuation }
+        lock.unlock()
+        if let early { continuation.resume(with: early) }
+    }
+
+    /// Adopt a timeout task, cancelling it at once if there is already a result.
+    func setTimeout(_ task: Task<Void, Never>) {
+        lock.lock()
+        let isDone = result != nil
+        if !isDone { timeout = task }
+        lock.unlock()
+        if isDone { task.cancel() }
+    }
+
+    /// Returns true for the call that decided the outcome.
+    @discardableResult
+    func resume(with newResult: Result<T, Error>) -> Bool {
+        lock.lock()
+        guard result == nil else {
+            lock.unlock()
+            return false
+        }
+        result = newResult
+        let waiting = continuation
+        continuation = nil
+        let sleeper = timeout
+        timeout = nil
+        lock.unlock()
+        sleeper?.cancel()
+        waiting?.resume(with: newResult)
         return true
     }
 }
@@ -265,7 +330,6 @@ private final class ContinuationGuard: @unchecked Sendable {
 public enum PrivilegeBrokerError: Error, LocalizedError {
     case requiresApproval
     case connectionFailed
-    case helperNotInstalled
     case operationFailed(String)
 
     public var errorDescription: String? {
@@ -275,8 +339,6 @@ public enum PrivilegeBrokerError: Error, LocalizedError {
                 + "General → Login Items & Extensions"
         case .connectionFailed:
             return "Could not connect to the privileged helper"
-        case .helperNotInstalled:
-            return "The privileged helper is not installed"
         case .operationFailed(let message):
             return message
         }
@@ -318,5 +380,45 @@ public enum PrivilegedCommand {
             return (output, .direct)
         }
         return (try await PrivilegeBroker.shared.listConfigurationProfiles(), .helper)
+    }
+
+    /// Root's `com.apple.loginwindow` preferences, where login and logout hooks are
+    /// configured. `data` is `nil` when the file does not exist, meaning no hooks.
+    public static func readRootLoginWindowPreferences() async throws -> (data: Data?, route: Route) {
+        try await readFile(HelperConstants.rootLoginWindowPreferences)
+    }
+
+    /// Accounts that have a crontab. Unlike `crontab -l`, not limited to the
+    /// invoking user.
+    public static func listCrontabUsers() async throws -> (users: [String], route: Route) {
+        guard PathUtilities.isRoot else {
+            return (try await PrivilegeBroker.shared.listCrontabs(), .helper)
+        }
+        let directory = HelperConstants.crontabDirectory
+        guard PathUtilities.exists(directory) else { return ([], .direct) }
+        return (try SafeRead.directoryEntries(atPath: directory) {
+            HelperConstants.normalize($0) == directory
+        }, .direct)
+    }
+
+    /// One account's crontab, or `nil` if it has none. `user` is a name returned by
+    /// `listCrontabUsers()`.
+    public static func readCrontab(user: String) async throws -> (text: String?, route: Route) {
+        guard !user.isEmpty, !user.hasPrefix("."), !user.contains("/") else {
+            throw PrivilegeBrokerError.operationFailed("invalid account name")
+        }
+        let (data, route) = try await readFile(HelperConstants.crontabDirectory + "/" + user)
+        return (data.map { String(decoding: $0, as: UTF8.self) }, route)
+    }
+
+    private static func readFile(_ path: String) async throws -> (data: Data?, route: Route) {
+        guard PathUtilities.isRoot else {
+            return (try await PrivilegeBroker.shared.readFile(atPath: path), .helper)
+        }
+        do {
+            return (try SafeRead.data(atPath: path), .direct)
+        } catch SafeRead.Failure.cannotOpen(_, errno: ENOENT) {
+            return (nil, .direct)
+        }
     }
 }

@@ -14,6 +14,9 @@ public struct CSVExporter: Sendable {
             "Executable Path", "Interpreted Payload", "Config Path", "Run Context",
             "Owner", "Arguments", "Risk Reasons", "Mitigating Factors",
             "Risky Entitlements", "Created", "Modified",
+            // Added later: new columns go at the end, so existing readers keep theirs.
+            "Signature Status", "Notarization Status", "Claimed Team ID (unverified)",
+            "Partial Scan",
         ].map { escapeCSV($0) }.joined(separator: ","))
 
         // Data rows
@@ -29,7 +32,8 @@ public struct CSVExporter: Sendable {
                 item.isEnabled ? "Enabled" : "Disabled",
                 // Three states, named explicitly. An empty cell for "never verified"
                 // was indistinguishable from "no data".
-                signing == nil ? "Not verified" : (signing!.isSigned ? "Yes" : "No"),
+                item.signatureSummary == .unverified
+                    ? "Not verified" : (signing?.isSigned == true ? "Yes" : "No"),
                 signing?.isNotarized == true ? "Yes" : "",
                 signing?.isAdHocSigned == true ? "Yes" : "",
                 signing?.teamIdentifier ?? "",
@@ -45,6 +49,10 @@ public struct CSVExporter: Sendable {
                 (signing?.entitlements ?? []).joined(separator: "; "),
                 item.timestamps.created?.formatted(.iso8601) ?? "",
                 item.timestamps.modified?.formatted(.iso8601) ?? "",
+                signing?.status.displayName ?? "Not verified",
+                signing?.notarization.displayName ?? "",
+                signing?.claimedTeamIdentifier ?? "",
+                result.isPartial ? "Yes" : "No",
             ]
             lines.append(fields.map { escapeCSV($0) }.joined(separator: ","))
         }
@@ -64,19 +72,35 @@ public struct CSVExporter: Sendable {
     /// emitted completely unguarded.
     ///
     /// Prefixing with an apostrophe forces the cell to be read as text.
+    ///
+    /// Everything here is decided on unicode scalars. `String.contains` compares
+    /// grapheme clusters, so `","` + U+0301 was not seen as a comma, and CRLF — one
+    /// `Character` in Swift — was seen as neither `\r` nor `\n`. Spreadsheets split
+    /// on code points, so both shifted columns or rows.
     func escapeCSV(_ value: String) -> String {
-        var escaped = value
+        var out = String.UnicodeScalarView()
+        var needsQuotes = false
 
-        if let first = escaped.unicodeScalars.first,
+        if let first = value.unicodeScalars.first,
            "=+-@\t\r".unicodeScalars.contains(first) {
-            escaped = "'" + escaped
+            out.append("'")
         }
-
-        // `\r` is included: a bare carriage return splits the row for strict readers.
-        if escaped.contains(",") || escaped.contains("\"")
-            || escaped.contains("\n") || escaped.contains("\r") {
-            return "\"\(escaped.replacingOccurrences(of: "\"", with: "\"\""))\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\"":
+                needsQuotes = true
+                out.append("\"")
+                out.append("\"")
+            // `\r` is included: a bare carriage return splits the row for strict
+            // readers.
+            case ",", "\n", "\r":
+                needsQuotes = true
+                out.append(scalar)
+            default:
+                out.append(scalar)
+            }
         }
-        return escaped
+        guard needsQuotes else { return String(out) }
+        return "\"" + String(out) + "\""
     }
 }

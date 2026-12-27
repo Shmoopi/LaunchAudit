@@ -37,7 +37,18 @@ public struct LoginItemScanner: PersistenceScanner {
         return paths
     }
 
-    public init() {}
+    private let isRoot: Bool
+    private let consoleUser: @Sendable () -> String?
+
+    public init() { self.init(isRoot: PathUtilities.isRoot) }
+
+    init(
+        isRoot: Bool,
+        consoleUser: @escaping @Sendable () -> String? = { UserCommand.consoleUser() }
+    ) {
+        self.isRoot = isRoot
+        self.consoleUser = consoleUser
+    }
 
     public func scan() async throws -> ScanOutcome {
         var outcome = ScanOutcome()
@@ -47,23 +58,25 @@ public struct LoginItemScanner: PersistenceScanner {
         // avoided — Apple Events raise an Automation consent dialog on first use,
         // and BTMScanner is the canonical source on macOS 13+ anyway.
         if !ScanEnvironment.shared.avoidInteractivePrompts {
-            if let output = await ProcessRunner.shared.tryRun(
-                "/usr/bin/osascript",
-                arguments: ["-e", Self.loginItemsScript],
-                timeout: 5
-            ) {
-                for item in parseSystemEventsOutput(output) {
-                    seenKeys.insert(item.name.lowercased())
-                    outcome.items.append(item)
+            // System Events answers for the account that asks. As root that is an
+            // account with no login items, so ask as whoever is at the screen.
+            if let user = isRoot ? consoleUser() : PathUtilities.currentUser {
+                do {
+                    let output = try await UserCommand.run(
+                        tool: "/usr/bin/osascript",
+                        arguments: ["-e", Self.loginItemsScript],
+                        user: user,
+                        timeout: Self.systemEventsTimeout
+                    )
+                    for item in parseSystemEventsOutput(output, user: user) {
+                        seenKeys.insert(item.name.lowercased())
+                        outcome.items.append(item)
+                    }
+                } catch {
+                    outcome.errors.append(systemEventsError(error))
                 }
             } else {
-                outcome.errors.append(ScanError(
-                    category: category,
-                    message: "Could not query System Events for login items. If macOS "
-                        + "denied the Automation prompt, grant access in System Settings → "
-                        + "Privacy & Security → Automation.",
-                    isPermissionDenied: true
-                ))
+                outcome.errors.append(Self.noConsoleUserNote)
             }
         }
 
@@ -121,10 +134,53 @@ public struct LoginItemScanner: PersistenceScanner {
         return outcome
     }
 
-    // MARK: - System Events Parsing
+    // MARK: - System Events
+
+    /// Covers the first-run Automation prompt, which blocks osascript until the
+    /// user answers. Kept under `ScanOptions.perScannerTimeout` (30 s) so that this
+    /// scanner reports the timeout itself instead of losing its other results.
+    private static let systemEventsTimeout: TimeInterval = 25
+
+    /// Not a gap: root can read the Background Task Management database, which holds
+    /// every account's login items and is what macOS itself goes by.
+    static let noConsoleUserNote = ScanError(
+        category: .loginItems,
+        message: "Running as root with no one logged in at the screen, so System Events was "
+            + "not asked for login items. Background Task Management is the authoritative "
+            + "source and is scanned separately.",
+        isPermissionDenied: false,
+        lostCoverage: false
+    )
+
+    /// Explain a failed query. Not answering the prompt in time is not a refusal,
+    /// and sending that user to change a setting they never set is wrong.
+    func systemEventsError(_ error: Error) -> ScanError {
+        let message: String
+        var denied = false
+        switch error {
+        case ProcessRunnerError.timeout:
+            message = "Login items: timed out waiting for permission to query System "
+                + "Events, so they were not fully checked. If macOS is asking to let LaunchAudit control System "
+                + "Events, answer the prompt and scan again."
+        // -1743 is errAEEventNotPermitted.
+        case ProcessRunnerError.nonZeroExit(_, let stderr)
+            where stderr.contains("-1743") || stderr.contains("Not authorized"):
+            denied = true
+            message = "Not allowed to query System Events for login items. Grant access in "
+                + "System Settings → Privacy & Security → Automation."
+        default:
+            message = "Could not query System Events for login items: "
+                + error.localizedDescription
+        }
+        return ScanError(
+            category: category, message: message, isPermissionDenied: denied, lostCoverage: true
+        )
+    }
 
     /// Parse the line-delimited `name<TAB>path` output.
-    func parseSystemEventsOutput(_ output: String) -> [PersistenceItem] {
+    func parseSystemEventsOutput(
+        _ output: String, user: String = PathUtilities.currentUser
+    ) -> [PersistenceItem] {
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "missing value" else { return [] }
 
@@ -148,7 +204,7 @@ public struct LoginItemScanner: PersistenceScanner {
                 executablePath: path.flatMap { resolveExecutable($0) } ?? path,
                 isEnabled: true,
                 runContext: .login,
-                owner: .user(PathUtilities.currentUser),
+                owner: .user(user),
                 timestamps: path.map { PathUtilities.timestamps(for: $0) } ?? ItemTimestamps(),
                 rawMetadata: ["Source": .string("System Events")]
             ))
@@ -162,13 +218,6 @@ public struct LoginItemScanner: PersistenceScanner {
     private func resolveExecutable(_ path: String) -> String? {
         guard path.hasSuffix(".app") || path.hasSuffix(".app/") else { return path }
         let appPath = path.hasSuffix("/") ? String(path.dropLast()) : path
-        let infoPlistPath = (appPath as NSString).appendingPathComponent("Contents/Info.plist")
-        guard let dict = try? PlistParser().parse(at: infoPlistPath),
-              let execName = dict["CFBundleExecutable"] as? String else {
-            return appPath
-        }
-        let execPath = (appPath as NSString)
-            .appendingPathComponent("Contents/MacOS/\(execName)")
-        return PathUtilities.exists(execPath) ? execPath : appPath
+        return AppBundle.executable(in: appPath) ?? appPath
     }
 }

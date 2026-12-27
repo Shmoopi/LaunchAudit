@@ -18,42 +18,57 @@ concurrency:
 jobs:
   build:
     name: Build & Test
-    runs-on: macos-15
+    # The only image with SDK 27; `macos-26` stops at Xcode 26.6.
+    runs-on: xcode-27
+    timeout-minutes: 30
     strategy:
       matrix:
-        xcode: ['16.0']
+        xcode: ['27.2']
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Select Xcode ${{ matrix.xcode }}
         run: sudo xcode-select -s /Applications/Xcode_${{ matrix.xcode }}.app
 
+      # A specific release, checked against its published digest, rather than
+      # whatever Homebrew serves today.
       - name: Install XcodeGen
-        run: brew install xcodegen
+        env:
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "${XCODEGEN_SHA256}  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Generate Xcode Project
         run: xcodegen generate
 
+      # `pipefail`, or the step reports the formatter's status and a failed build or
+      # test run passes.
       - name: Build
         run: |
+          set -o pipefail
           xcodebuild build \
             -project LaunchAudit.xcodeproj \
             -scheme LaunchAudit \
             -configuration Debug \
             -destination 'platform=macOS' \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
-            | xcpretty --color
+            CODE_SIGNING_ALLOWED=NO \
+            | xcbeautify
 
       - name: Test
         run: |
+          set -o pipefail
           xcodebuild test \
             -project LaunchAudit.xcodeproj \
             -scheme LaunchAudit \
             -configuration Debug \
             -destination 'platform=macOS' \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
-            | xcpretty --color
+            CODE_SIGNING_ALLOWED=NO \
+            | xcbeautify

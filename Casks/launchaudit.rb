@@ -1,10 +1,9 @@
 # This file is generated on release.
 #
-# `update-cask.yml` rewrites `version` and `sha256` when a release is published,
-# and fails the job if either placeholder survives. Until the first release is
-# actually *published* (both existing releases are drafts, which is why this cask
-# was stuck at 1.0.0 with a placeholder hash and every `brew install --cask`
-# failed), the checksum below is intentionally invalid: a loud failure is the
+# release.yml calls update-cask.yml after creating a release; it rewrites `version`
+# and `sha256`, and fails if the placeholder survives. For a release that was missed,
+# run "Update Homebrew Cask" by hand from the Actions tab with the release's tag.
+# Until then the checksum below is intentionally invalid: a loud failure is the
 # correct behavior for a security tool, and far better than `sha256 :no_check`,
 # which would install an unverified archive.
 cask "launchaudit" do
@@ -42,8 +41,9 @@ cask "launchaudit" do
   ]
 
   caveats <<~EOS
-    LaunchAudit installs a privileged helper the first time you scan, so it can
-    read Background Task Management and configuration profiles. Approve it in
+    LaunchAudit can install an optional privileged helper, if you turn it on, to
+    read Background Task Management, configuration profiles, root's login-hook
+    preferences and other accounts' crontabs. Approve it in
     System Settings → General → Login Items & Extensions.
 
     Prefer not to install a background item? `sudo launchaudit scan` covers the

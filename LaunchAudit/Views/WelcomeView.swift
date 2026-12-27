@@ -1,8 +1,11 @@
 import SwiftUI
 
 struct WelcomeView: View {
-    var onBeginScan: () -> Void
-    var onDismiss: () -> Void
+    @Environment(ScanViewModel.self) private var viewModel
+
+    /// Off until the user turns it on: installing a root helper is their decision,
+    /// not a side effect of starting a scan.
+    @State private var useHelper = false
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: true) {
@@ -13,21 +16,24 @@ struct WelcomeView: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: 64, height: 64)
+                        .accessibilityHidden(true)
 
                     Text("Welcome to LaunchAudit")
                         .font(.title2.bold())
+                        .accessibilityAddTraits(.isHeader)
 
                     Text("Comprehensive macOS persistence auditor")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.top, 8)
+                .padding(.top, 16)
 
                 // What it does
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
                         Label("What LaunchAudit Does", systemImage: "magnifyingglass")
                             .font(.subheadline.bold())
+                            .accessibilityAddTraits(.isHeader)
 
                         Text("Scans your Mac for every known persistence mechanism \u{2014} software registered to run automatically at boot, login, on a schedule, or in response to system events.")
                             .font(.caption)
@@ -64,34 +70,39 @@ struct WelcomeView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("Administrator Access", systemImage: "lock.shield")
                             .font(.subheadline.bold())
+                            .accessibilityAddTraits(.isHeader)
 
-                        Text("Many system locations require elevated privileges. LaunchAudit never modifies files \u{2014} it only reads system state.")
+                        Text("LaunchAudit never changes anything. Most of a scan needs no special access, but only administrators can read:")
                             .font(.caption)
                             .fixedSize(horizontal: false, vertical: true)
 
                         VStack(alignment: .leading, spacing: 4) {
-                            PermissionRow(title: "System Launch Daemons & Agents")
-                            PermissionRow(title: "Privileged Helper Tools")
-                            PermissionRow(title: "Security & Auth Plugins")
-                            PermissionRow(title: "Kernel & System Extensions")
-                            PermissionRow(title: "Background Task Management DB")
-                            PermissionRow(title: "Configuration Profiles")
+                            ForEach(HelperWording.reads, id: \.self) { PermissionRow(title: $0) }
                         }
 
-                        Text("The helper appears under \u{201C}Allow in the Background\u{201D} in System Settings, but only runs while LaunchAudit is open \u{2014} never on its own.")
-                            .font(.caption2)
+                        if viewModel.privilegeStatus == .enabled {
+                            Label("The privileged helper is turned on", systemImage: "checkmark.circle.fill")
+                                .font(.caption.bold())
+                        } else {
+                            Toggle("Read these too, using a privileged helper", isOn: $useHelper)
+                                .font(.caption.bold())
+                        }
+
+                        Text("\(HelperWording.behavior) \(HelperWording.approval)")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text("You can decline \u{2014} the scan will still cover items readable by your user account.")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                        Text("Without it, those areas are reported as incomplete. You can turn it on or remove it at any time from the LaunchAudit menu.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(2)
                 }
 
                 VStack(spacing: 8) {
-                    Button(action: onBeginScan) {
+                    Button { viewModel.beginAudit(useHelper: useHelper) } label: {
                         Label("Begin Audit", systemImage: "play.fill")
                             .font(.headline)
                             .frame(maxWidth: 220)
@@ -100,31 +111,22 @@ struct WelcomeView: View {
                     .controlSize(.large)
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(viewModel.isScanning)
 
                     // An escape hatch. "Begin Audit" used to be the only control,
                     // and with no `.cancelAction` button Escape did nothing either —
                     // so a first-run user who wanted to read the docs first, or who
                     // was not ready to approve a background item, was stuck.
-                    Button("Not Now", action: onDismiss)
+                    Button("Not Now") { viewModel.dismissWelcome() }
                         .buttonStyle(.link)
                         .keyboardShortcut(.cancelAction)
                 }
-
-                // What actually happens: SMAppService shows a "Background Items
-                // Added" notification and needs a toggle in System Settings. There
-                // is no password prompt, and promising one left users waiting for a
-                // dialog that never appeared.
-                Text("macOS will ask you to approve a background helper in "
-                     + "System Settings \u{2014} there is no password prompt.")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .multilineTextAlignment(.center)
-                    .padding(.bottom, 8)
+                .padding(.bottom, 16)
             }
             .padding(.horizontal, 24)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 420, height: 520)
+        .frame(width: 460, height: 600)
     }
 }
 
@@ -138,7 +140,8 @@ private struct FeatureRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon)
-                .foregroundStyle(.blue)
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
                 .frame(width: 16)
                 .font(.caption)
             VStack(alignment: .leading, spacing: 1) {
@@ -157,9 +160,10 @@ private struct PermissionRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+            Image(systemName: "lock.fill")
+                .foregroundStyle(.secondary)
                 .font(.caption2)
+                .accessibilityHidden(true)
             Text(title)
                 .font(.caption)
         }

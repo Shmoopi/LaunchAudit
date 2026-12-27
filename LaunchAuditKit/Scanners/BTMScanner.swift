@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct BTMScanner: PersistenceScanner {
     public let category = PersistenceCategory.backgroundTaskManagement
@@ -18,6 +19,17 @@ public struct BTMScanner: PersistenceScanner {
         do {
             let (output, route) = try await PrivilegedCommand.dumpBTM()
             var outcome = ScanOutcome(items: parseBTMOutput(output))
+            // Every Mac has records here (Apple's own at least), so none at all
+            // means the dump was empty or its format changed.
+            if Self.parseRecords(output).isEmpty {
+                outcome.errors.append(ScanError(
+                    category: category,
+                    message: "sfltool dumpbtm returned no recognizable records, so "
+                        + "Background Task Management could not be audited",
+                    isPermissionDenied: false,
+                    lostCoverage: true
+                ))
+            }
             if route == .helper {
                 for index in outcome.items.indices {
                     outcome.items[index].rawMetadata["ReadVia"] = .string("privileged helper")
@@ -25,116 +37,171 @@ public struct BTMScanner: PersistenceScanner {
             }
             return outcome
         } catch {
-            return ScanOutcome(errors: [ScanError(
-                category: category,
-                message: "Could not read Background Task Management: "
-                    + "\(error.localizedDescription). This category needs root — "
-                    + "either approve the LaunchAudit helper in System Settings → "
-                    + "General → Login Items & Extensions, or run `sudo launchaudit scan`.",
-                isPermissionDenied: true
+            return ScanOutcome(errors: [ScanErrorFactory.needsPrivilege(
+                "Could not read Background Task Management", error: error, category: category
             )])
         }
     }
 
     // MARK: - Parsing
 
-    /// Parse the full sfltool dumpbtm output into items.
-    func parseBTMOutput(_ output: String) -> [PersistenceItem] {
-        var items: [PersistenceItem] = []
-        var seenUUIDs = Set<String>()
+    /// One numbered item from the dump, before relationships are resolved.
+    struct Record {
+        /// UID of the section the item was listed under.
+        var uid: Int?
+        var fields: [String: String] = [:]
+        var embeddedItems: [String] = []
 
-        // Split into per-UID sections
-        let sections = output.components(separatedBy: "========================")
-        // Sections alternate: header, content, header, content...
-        for section in sections {
-            let trimmed = section.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.contains("Items:") else { continue }
-
-            // Determine UID context from the preceding header
-            let uid = extractUID(from: trimmed)
-
-            // Split section into individual item blocks on " #N:"
-            let itemBlocks = splitItemBlocks(trimmed)
-
-            for block in itemBlocks {
-                guard let parsed = parseItemBlock(block, uid: uid) else { continue }
-                // Deduplicate across UID sections by UUID
-                guard seenUUIDs.insert(parsed.uuid).inserted else { continue }
-                items.append(parsed.item)
+        /// The item's location with `file://` and percent-encoding removed. An
+        /// embedded item's is relative to its parent (`Contents/Library/…`).
+        var location: String? {
+            guard var url = fields["URL"] else { return nil }
+            if url.hasPrefix("file://") {
+                url = String(url.dropFirst("file://".count))
+                url = url.removingPercentEncoding ?? url
             }
+            while url.count > 1, url.hasSuffix("/") { url.removeLast() }
+            return url.isEmpty ? nil : url
+        }
+    }
+
+    /// Parse the full `sfltool dumpbtm` output into items.
+    ///
+    /// - Parameter userName: maps a UID to an account name; injectable for tests.
+    func parseBTMOutput(
+        _ output: String,
+        userName: (Int) -> String? = BTMScanner.accountName
+    ) -> [PersistenceItem] {
+        let records = Self.parseRecords(output)
+
+        // Parent identifiers are only unique within one user's records.
+        var byIdentifier: [String: Record] = [:]
+        for record in records {
+            guard let identifier = record.fields["Identifier"] else { continue }
+            let key = Self.identifierKey(identifier, uid: record.uid)
+            if byIdentifier[key] == nil { byIdentifier[key] = record }
         }
 
+        var items: [PersistenceItem] = []
+        var seenUUIDs = Set<String>()
+        for record in records {
+            // The same record can be listed under more than one UID section.
+            if let uuid = record.fields["UUID"], !seenUUIDs.insert(uuid).inserted { continue }
+            let container = Self.containerPath(of: record, in: byIdentifier)
+            if let item = makeItem(record, container: container, userName: userName) {
+                items.append(item)
+            }
+        }
         return items
     }
 
-    /// Split a section's Items area into individual numbered blocks.
-    private func splitItemBlocks(_ section: String) -> [String] {
-        // Find "Items:" marker
-        guard let itemsRange = section.range(of: "Items:") else { return [] }
-        let itemsBody = String(section[itemsRange.upperBound...])
+    /// Split the dump into records.
+    ///
+    /// The UID heading sits *between* two `====` rules and the items follow the
+    /// second one, so the UID is carried forward line by line. An item heading is
+    /// `#N:` alone on its line; `#N: identifier` is an entry in the preceding
+    /// item's "Embedded Item Identifiers" list.
+    static func parseRecords(_ output: String) -> [Record] {
+        var records: [Record] = []
+        var current: Record?
+        var uid: Int?
 
-        // Split on the " #N:" pattern (each item starts with " #<number>:")
-        var blocks: [String] = []
-        let pattern = #"\n\s*#\d+:"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let nsString = itemsBody as NSString
-        let matches = regex.matches(in: itemsBody, range: NSRange(location: 0, length: nsString.length))
-
-        for (i, match) in matches.enumerated() {
-            let start = match.range.location
-            let end = i + 1 < matches.count
-                ? matches[i + 1].range.location
-                : nsString.length
-            let block = nsString.substring(with: NSRange(location: start, length: end - start))
-            blocks.append(block)
+        func flush() {
+            if let record = current { records.append(record) }
+            current = nil
         }
 
-        return blocks
-    }
-
-    private struct ParsedItem {
-        let uuid: String
-        let item: PersistenceItem
-    }
-
-    /// Parse a single BTM item block.
-    private func parseItemBlock(_ block: String, uid: Int?) -> ParsedItem? {
-        var fields: [String: String] = [:]
-
-        for line in block.components(separatedBy: "\n") {
+        for line in output.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard let colonRange = trimmed.range(of: ": ") else { continue }
-            let key = String(trimmed[..<colonRange.lowerBound])
-                .trimmingCharacters(in: .whitespaces)
-            let value = String(trimmed[colonRange.upperBound...])
-                .trimmingCharacters(in: .whitespaces)
-            if !value.isEmpty && value != "(null)" {
-                fields[key] = value
+
+            if trimmed.hasPrefix("Records for UID ") {
+                flush()
+                uid = Int(trimmed.dropFirst("Records for UID ".count)
+                    .prefix { $0.isNumber || $0 == "-" })
+                continue
             }
-        }
-
-        // Also extract Embedded Item Identifiers and Assoc. Bundle IDs
-        var embeddedItems: [String] = []
-        var assocBundleIDs: [String] = []
-        for line in block.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("#") && trimmed.contains(": ") && !trimmed.hasPrefix("# ") {
-                // "#1: identifier" under Embedded Item Identifiers
-                if let value = trimmed.components(separatedBy: ": ").last {
-                    embeddedItems.append(value)
+            if trimmed.hasPrefix("====") {
+                flush()
+                continue
+            }
+            if trimmed.hasPrefix("#") {
+                let number = trimmed.dropFirst().prefix(while: \.isNumber)
+                let rest = trimmed.dropFirst(1 + number.count)
+                if !number.isEmpty, rest.hasPrefix(":") {
+                    let value = rest.dropFirst().trimmingCharacters(in: .whitespaces)
+                    if value.isEmpty {
+                        flush()
+                        current = Record(uid: uid)
+                    } else {
+                        current?.embeddedItems.append(value)
+                    }
+                    continue
                 }
             }
+
+            guard current != nil, let colon = trimmed.range(of: ": ") else { continue }
+            let key = trimmed[..<colon.lowerBound].trimmingCharacters(in: .whitespaces)
+            let value = trimmed[colon.upperBound...].trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty, value != "(null)" { current?.fields[key] = value }
         }
+        flush()
+        return records
+    }
+
+    private static func identifierKey(_ identifier: String, uid: Int?) -> String {
+        "\(uid.map(String.init) ?? "?")\u{1F}\(identifier)"
+    }
+
+    /// Absolute path of the bundle a relative location is relative to, following
+    /// `Parent Identifier` upwards.
+    private static func containerPath(
+        of record: Record, in byIdentifier: [String: Record]
+    ) -> String? {
+        var components: [String] = []
+        var current = record
+        // Real nesting is one or two levels; the bound stops a cycle.
+        for _ in 0..<8 {
+            guard let parentID = current.fields["Parent Identifier"],
+                  let parent = byIdentifier[identifierKey(parentID, uid: current.uid)]
+            else { return nil }
+            if let location = parent.location {
+                components.insert(location, at: 0)
+                if location.hasPrefix("/") { return components.joined(separator: "/") }
+            }
+            current = parent
+        }
+        return nil
+    }
+
+    private static func absolute(_ path: String?, container: String?) -> String? {
+        guard let path else { return nil }
+        if path.hasPrefix("/") { return path }
+        return container.map { ($0 as NSString).appendingPathComponent(path) }
+    }
+
+    static func accountName(forUID uid: Int) -> String? {
+        guard uid >= 0, let id = uid_t(exactly: uid), let entry = getpwuid(id) else { return nil }
+        return String(cString: entry.pointee.pw_name)
+    }
+
+    /// Build the item for one record, or nil for a pure grouping record.
+    private func makeItem(
+        _ record: Record,
+        container: String?,
+        userName: (Int) -> String?
+    ) -> PersistenceItem? {
+        let fields = record.fields
+
+        var assocBundleIDs: [String] = []
         if let assocLine = fields["Assoc. Bundle IDs"] {
             // Format: "[ com.id1, com.id2 ]"
-            let cleaned = assocLine
+            assocBundleIDs = assocLine
                 .trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
-            assocBundleIDs = cleaned.components(separatedBy: ", ")
+                .components(separatedBy: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
         }
 
-        let uuid = fields["UUID"] ?? UUID().uuidString
         let name = fields["Name"] ?? fields["Identifier"] ?? "Unknown"
         let identifier = fields["Identifier"]
         let itemType = fields["Type"]
@@ -142,56 +209,51 @@ public struct BTMScanner: PersistenceScanner {
         let teamID = fields["Team Identifier"]
         let bundleID = fields["Bundle Identifier"]
 
-        // Parse URL
-        var url = fields["URL"]
-        if let u = url, u.hasPrefix("file://") {
-            url = u.removingPercentEncoding ?? u
-            url = url?.replacingOccurrences(of: "file://", with: "")
-        }
+        let url = Self.absolute(record.location, container: container)
+        let execPath = Self.absolute(fields["Executable Path"], container: container)
 
-        // Parse Executable Path
-        let execPath = fields["Executable Path"]
-
-        // Parse disposition
+        // "[enabled, disallowed, visible, notified] (0x9)". `enabled` is what the
+        // app asked for and `allowed` is what the user permits; it takes both to
+        // run. Compared as whole tokens, since "disallowed" contains "allowed".
         let disposition = fields["Disposition"] ?? ""
-        let isEnabled = disposition.contains("enabled")
-        let isAllowed = !disposition.contains("disallowed")
+        let flags = Set(
+            disposition.components(separatedBy: CharacterSet(charactersIn: "[],() "))
+                .map { $0.lowercased() }
+        )
+        let isAllowed = !flags.contains("disallowed")
+        let isEnabled = flags.contains("enabled") && isAllowed
 
-        // Parse type code
         let typeCode = parseTypeCode(itemType)
-
-        // Determine run context from type
         let runContext: RunContext = {
             switch typeCode {
             case .loginItem, .app: return .login
             case .legacyAgent, .agent: return .login
             case .legacyDaemon, .daemon: return .boot
-            case .backgroundAppRefresh: return .onDemand
             default: return .onDemand
             }
         }()
 
         // Skip pure "developer" container records that just group sub-items
         // unless they have a URL (i.e., they're actual apps)
-        if typeCode == .developer && url == nil && execPath == nil {
+        if typeCode == .developer && record.location == nil && fields["Executable Path"] == nil {
             return nil
         }
 
-        // Determine owner
         let owner: ItemOwner = {
-            if let uid = uid {
-                if uid == 0 || uid == -2 { return .system }
-                return .user(PathUtilities.currentUser)
-            }
-            return .system
+            // A daemon runs in the system domain whoever's record it is.
+            if typeCode == .daemon || typeCode == .legacyDaemon { return .system }
+            // 0 is root and -2 the pseudo-user for system-wide records.
+            guard let uid = record.uid, uid > 0 else { return .system }
+            return .user(userName(uid) ?? "uid \(uid)")
         }()
 
-        // Resolve executable for .app bundles
         let resolvedExecPath: String?
-        if let ep = execPath {
-            resolvedExecPath = ep
-        } else if let u = url, u.hasSuffix(".app") || u.hasSuffix(".app/") {
-            resolvedExecPath = resolveAppExecutable(u)
+        if let execPath {
+            resolvedExecPath = execPath
+        } else if let url, url.hasSuffix(".app") {
+            resolvedExecPath = AppBundle.executable(in: url)
+        } else if let url, let container, url.hasSuffix(".plist") {
+            resolvedExecPath = resolveBundledJob(url, container: container)
         } else {
             resolvedExecPath = nil
         }
@@ -204,13 +266,19 @@ public struct BTMScanner: PersistenceScanner {
         if let d = developerName { metadata["DeveloperName"] = .string(d) }
         if let t = teamID { metadata["TeamIdentifier"] = .string(t) }
         if let b = bundleID { metadata["BundleIdentifier"] = .string(b) }
+        if let uid = record.uid { metadata["UID"] = .string("\(uid)") }
         if !disposition.isEmpty { metadata["Disposition"] = .string(disposition) }
         if !isAllowed { metadata["Disallowed"] = .bool(true) }
         if let flags = fields["Flags"] { metadata["Flags"] = .string(flags) }
         if let gen = fields["Generation"] { metadata["Generation"] = .string(gen) }
         if let parent = fields["Parent Identifier"] { metadata["ParentIdentifier"] = .string(parent) }
-        if !embeddedItems.isEmpty {
-            metadata["EmbeddedItems"] = .array(embeddedItems.map { .string($0) })
+        if let container { metadata["ParentPath"] = .string(container) }
+        // Keep a location that could not be anchored visible rather than dropping it.
+        if url == nil, let relative = record.location {
+            metadata["UnresolvedURL"] = .string(relative)
+        }
+        if !record.embeddedItems.isEmpty {
+            metadata["EmbeddedItems"] = .array(record.embeddedItems.map { .string($0) })
         }
         if !assocBundleIDs.isEmpty {
             metadata["AssocBundleIDs"] = .array(assocBundleIDs.map { .string($0) })
@@ -223,7 +291,7 @@ public struct BTMScanner: PersistenceScanner {
             displayName = name
         }
 
-        let item = PersistenceItem(
+        return PersistenceItem(
             category: category,
             name: displayName,
             label: identifier ?? bundleID,
@@ -234,19 +302,9 @@ public struct BTMScanner: PersistenceScanner {
             owner: owner,
             rawMetadata: metadata
         )
-
-        return ParsedItem(uuid: uuid, item: item)
     }
 
     // MARK: - Helpers
-
-    private func extractUID(from section: String) -> Int? {
-        // "Records for UID 501 : ..."
-        guard let range = section.range(of: "Records for UID ") else { return nil }
-        let after = section[range.upperBound...]
-        let uidStr = after.prefix(while: { $0.isNumber || $0 == "-" })
-        return Int(uidStr)
-    }
 
     private enum BTMType {
         case app, loginItem, agent, legacyAgent, daemon, legacyDaemon
@@ -270,14 +328,11 @@ public struct BTMScanner: PersistenceScanner {
         return .unknown
     }
 
-    private func resolveAppExecutable(_ appPath: String) -> String? {
-        let infoPlistPath = (appPath as NSString).appendingPathComponent("Contents/Info.plist")
-        guard let dict = try? PlistParser().parse(at: infoPlistPath),
-              let execName = dict["CFBundleExecutable"] as? String else {
-            return nil
-        }
-        let execPath = (appPath as NSString)
-            .appendingPathComponent("Contents/MacOS/\(execName)")
-        return PathUtilities.exists(execPath) ? execPath : nil
+    /// The program an app-embedded launchd plist runs. `BundleProgram` and relative
+    /// programs are relative to the app bundle.
+    private func resolveBundledJob(_ plistPath: String, container: String) -> String? {
+        guard let info = try? PlistParser().parseLaunchdPlist(at: plistPath) else { return nil }
+        let program = info.rawDictionary["BundleProgram"]?.stringValue ?? info.resolvedExecutable
+        return Self.absolute(program, container: container)
     }
 }

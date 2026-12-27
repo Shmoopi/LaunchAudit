@@ -3,7 +3,7 @@ options:
   bundleIdPrefix: net.shmoopi
   deploymentTarget:
     macOS: "14.0"
-  xcodeVersion: "16.0"
+  xcodeVersion: "27.0"
   minimumXcodeGenVersion: "2.38.0"
 
 settings:

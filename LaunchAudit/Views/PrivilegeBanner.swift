@@ -1,56 +1,53 @@
 import SwiftUI
 
-/// Surfaces the helper-daemon status to the user. Appears when the
-/// privileged helper is not enabled — i.e. some scanners had to be skipped
-/// because they need administrator access.
+/// Says that some areas need administrator access, and offers what to do about it.
 ///
-/// Pairs with `ScanViewModel.shouldShowPrivilegeBanner` for visibility logic
-/// and `openLoginItemsSettings()` for the deep-link to System Settings.
+/// Pairs with `ScanViewModel.shouldShowPrivilegeBanner` for visibility.
 struct PrivilegeBanner: View {
-    @EnvironmentObject var viewModel: ScanViewModel
+    @Environment(ScanViewModel.self) private var viewModel
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "lock.shield.fill")
                 .font(.title2)
-                .foregroundStyle(.orange)
+                .foregroundStyle(RiskLevel.high.glyphColor)
                 .frame(width: 28)
+                .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(headlineText)
-                    .font(.subheadline.bold())
+            VStack(alignment: .leading, spacing: 6) {
+                Text(headline)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
 
-                Text(bodyText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                // From Markdown, so that commands are set as code instead of
+                // showing literal backticks.
+                ForEach(paragraphs, id: \.self) { paragraph in
+                    Text(LocalizedStringKey(paragraph))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if let failure = viewModel.privilegeFailureMessage {
-                    Text(failure)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .padding(.top, 2)
+                    Text(verbatim: failure)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        viewModel.openLoginItemsSettings()
-                    } label: {
-                        Label("Open Login Items Settings", systemImage: "arrow.up.right.square")
+                FlowLayout(spacing: 10) {
+                    HelperActionButton(isExplained: true)
+                        .buttonStyle(.borderedProminent)
+                    if viewModel.privilegeStatus != .notInstalled {
+                        Button { viewModel.startScan() } label: {
+                            Label("Scan Again", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isScanning)
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-
-                    Button {
-                        Task { await viewModel.startScan() }
-                    } label: {
-                        Label("Re-Scan", systemImage: "arrow.clockwise")
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-                    .disabled(viewModel.isScanning)
                 }
-                .padding(.top, 4)
+                .controlSize(.small)
+                .padding(.top, 2)
             }
 
             Spacer(minLength: 8)
@@ -65,52 +62,83 @@ struct PrivilegeBanner: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Dismiss until next scan")
+            .help(dismissHelp)
+            .accessibilityLabel("Dismiss")
+            .accessibilityHint(dismissHelp)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.orange.opacity(0.10))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
-        )
+        .padding(.vertical, 12)
+        .background(Color.orange.opacity(0.10), in: CardMetrics.shape)
+        .overlay(CardMetrics.shape.strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+        .accessibilityElement(children: .contain)
     }
 
-    private var headlineText: String {
+    private var dismissHelp: String {
+        viewModel.privilegeStatus == .notInstalled
+            ? "Dismiss. You can turn the helper on later from the LaunchAudit menu."
+            : "Dismiss until the next scan"
+    }
+
+    private var headline: String {
         switch viewModel.privilegeStatus {
-        case .failed:
-            return "Privileged helper unavailable"
-        default:
-            return "Some scans need administrator access"
+        case .failed: return "The privileged helper is unavailable"
+        case .requiresApproval: return "The privileged helper needs your approval"
+        default: return "Some areas need administrator access"
         }
     }
 
-    /// What the helper actually is.
-    ///
-    /// This used to claim the helper "only runs while LaunchAudit is open — never
-    /// on its own" and "isn't a persistent background process". Both were false as
-    /// implemented: the daemon publishes a Mach service, so launchd starts it on
-    /// demand whether or not the app is running. Consent obtained against an
-    /// inaccurate description is not consent. The helper now exits after 30s idle,
-    /// and the text says what it does.
-    private var bodyText: String {
+    private var paragraphs: [String] {
         switch viewModel.privilegeStatus {
         case .failed:
-            return "LaunchAudit couldn't start its helper, so Background Items and "
-                + "Configuration Profiles could not be scanned. Those categories are "
-                + "reported as incomplete rather than empty. You can also get full "
-                + "coverage without the helper by running `sudo launchaudit scan`."
+            return [
+                "LaunchAudit could not start its helper, so it could not read "
+                    + "\(HelperWording.readsSentence). Those categories are reported as "
+                    + "incomplete rather than empty.",
+                HelperWording.alternative,
+            ]
+        case .requiresApproval:
+            return [
+                "Only administrators can read \(HelperWording.readsSentence). Approve the helper "
+                    + "in System Settings → General → Login Items & Extensions, then scan again.",
+                HelperWording.behavior,
+                HelperWording.alternative,
+            ]
         default:
-            return "Background Items and Configuration Profiles can only be read with "
-                + "administrator privileges. LaunchAudit installs a small helper that "
-                + "runs as root, answers only those two questions for this app, and "
-                + "quits 30 seconds after it is last used — macOS may start it again "
-                + "on demand. Enable it in System Settings → General → Login Items & "
-                + "Extensions, then scan again. Prefer not to? `sudo launchaudit scan` "
-                + "covers the same ground with no background item at all."
+            return [
+                "Only administrators can read \(HelperWording.readsSentence). LaunchAudit can "
+                    + "install a small helper to do that.",
+                "\(HelperWording.behavior) \(HelperWording.approval)",
+                HelperWording.alternative,
+            ]
+        }
+    }
+}
+
+/// The next step toward administrator access, whatever that currently is.
+struct HelperActionButton: View {
+    @Environment(ScanViewModel.self) private var viewModel
+    /// Whether what the helper does is already on screen beside the button. If
+    /// not, the button asks first.
+    var isExplained = false
+
+    var body: some View {
+        switch viewModel.privilegeStatus {
+        case .notInstalled, .unknown:
+            Button(isExplained ? "Turn On Helper" : "Turn On Helper…") {
+                if isExplained {
+                    Task { await viewModel.turnOnHelper() }
+                } else {
+                    viewModel.isConfirmingHelperInstall = true
+                }
+            }
+            .disabled(viewModel.isScanning)
+        case .requiresApproval, .failed:
+            Button("Open Login Items Settings", systemImage: "arrow.up.right.square") {
+                viewModel.openLoginItemsSettings()
+            }
+        case .enabled:
+            Button("Scan Again", systemImage: "arrow.clockwise") { viewModel.startScan() }
+                .disabled(viewModel.isScanning)
         }
     }
 }

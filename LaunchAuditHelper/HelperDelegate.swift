@@ -1,25 +1,33 @@
 import Foundation
-import Security
 import os
 
 private let log = Logger(subsystem: HelperConstants.helperBundleID, category: "xpc")
 
 /// NSXPCListener delegate that authenticates incoming connections.
 ///
-/// # Why this matters
+/// # What this protects, and what it does not
 ///
 /// This helper runs as **root** and publishes a Mach service in the system
 /// bootstrap namespace, so any non-sandboxed local process can look it up and
-/// connect. The previous implementation returned `true` unconditionally — not even
-/// a PID check — which handed every local process a root-privileged proxy able to
-/// dump the Background Task Management database, read MDM profile payloads and
-/// introspect launchd. That is a local privilege escalation and a TCC bypass: a
-/// process with no privacy grants at all could reach TCC-protected data through a
-/// root daemon that never asked who was calling.
+/// connect. The listener accepts only a peer that is LaunchAudit itself, signed by
+/// the team that signed this helper. Another program cannot open a connection,
+/// and so cannot call these methods with arguments of its choosing.
 ///
-/// `SMAuthorizedClients` in Info.plist does **not** cover this. It is an
-/// `SMJobBless` key; the helper is registered with `SMAppService.daemon(plistName:)`,
-/// which does not read it. The listener delegate is the only control that exists.
+/// It does **not** make the information private to LaunchAudit's user. The app is
+/// also a command-line tool: once an administrator has approved this helper, any
+/// local process can run `launchaudit scan` and read the result, including the
+/// Background Task Management database, configuration profiles, crontabs and login
+/// hooks, which otherwise require root. LaunchAudit is the caller the requirement
+/// checks for, whoever started it. Approving the helper is therefore a decision to
+/// let every local account *read* those listings.
+///
+/// The boundary that matters is what the helper can do at all: run two fixed,
+/// read-only Apple commands, and read the few files `HelperConstants` names. It
+/// accepts no command, writes nothing, and returns nothing else.
+///
+/// `SMAuthorizedClients` in Info.plist plays no part. It is an `SMJobBless` key;
+/// the helper is registered with `SMAppService.daemon(plistName:)`, which does not
+/// read it. The listener delegate is the only control that exists.
 final class HelperDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
 
     /// Serial queue guarding the idle-exit timer.
@@ -68,16 +76,17 @@ final class HelperDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable
             self.idleTimer = nil
         }
 
-        let onClose: @Sendable () -> Void = { [weak self] in
+        // Invalidation only. It happens exactly once per connection, including when
+        // the peer exits or fails the code requirement. An interruption can precede
+        // it, so counting both took the total to zero with another client still
+        // connected, and the idle timer then exited underneath that client.
+        newConnection.invalidationHandler = { [weak self] in
             guard let self else { return }
             self.queue.async {
                 self.activeConnections = max(0, self.activeConnections - 1)
                 if self.activeConnections == 0 { self.scheduleIdleExit() }
             }
         }
-        newConnection.invalidationHandler = onClose
-        newConnection.interruptionHandler = onClose
-
         newConnection.resume()
         return true
     }
@@ -87,7 +96,8 @@ final class HelperDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable
         idleTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + idleTimeout)
-        timer.setEventHandler {
+        timer.setEventHandler { [weak self] in
+            guard let self, self.activeConnections == 0 else { return }
             log.info("Exiting after idle timeout")
             exit(0)
         }
@@ -96,97 +106,20 @@ final class HelperDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable
     }
 
     /// The code requirement a client must satisfy: the LaunchAudit app, signed by
-    /// the same team that signed this helper.
-    ///
-    /// The team identifier is read from the helper's own signature at runtime rather
-    /// than hardcoded, so the requirement stays correct across signing identities
-    /// and cannot drift out of sync with the build.
-    ///
-    /// Note that pinning the bundle identifier alone is not enough: a requirement of
-    /// `identifier "net.shmoopi.launchaudit" and anchor apple generic` is satisfied
-    /// by *any* Developer ID-signed binary that declares that identifier, i.e. by
-    /// anyone with an Apple developer account. The leaf `subject.OU` pin is what
-    /// makes it specific to us.
-    static let clientRequirement: String? = {
-        guard let teamID = ownTeamIdentifier() else { return nil }
-        // `setCodeSigningRequirement` raises for a malformed requirement string, so
-        // only accept a team identifier of the documented shape before interpolating.
-        guard teamID.range(of: #"^[A-Z0-9]{6,12}$"#, options: .regularExpression) != nil else {
-            log.error("Refusing to build a requirement from an unexpected team identifier")
-            return nil
-        }
-        return """
-        identifier "\(HelperConstants.appBundleID)" \
-        and anchor apple generic \
-        and certificate leaf[subject.OU] = "\(teamID)"
-        """
-    }()
-
-    private static func ownTeamIdentifier() -> String? {
-        var code: SecCode?
-        guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let code else { return nil }
-
-        var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess,
-              let staticCode else { return nil }
-
-        var infoRef: CFDictionary?
-        guard SecCodeCopySigningInformation(
-            staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef
-        ) == errSecSuccess,
-              let info = infoRef as? [String: Any] else { return nil }
-
-        // Ad-hoc and unsigned builds have no team identifier. Returning nil here is
-        // what makes the listener fail closed for a development build.
-        guard let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
-              !teamID.isEmpty else {
-            return nil
-        }
-        return teamID
-    }
+    /// the same team that signed this helper, with a Developer ID in release builds.
+    static let clientRequirement: String? =
+        HelperTrust.requirement(forPeer: HelperConstants.appBundleID)
 }
 
 /// Implementation of the XPC helper service.
 final class HelperService: NSObject, LaunchAuditHelperProtocol {
 
-    /// Serializes subprocess work so a burst of connections cannot fork an
-    /// unbounded number of root processes. An actor rather than a
-    /// `DispatchSemaphore`, which is unsafe to block on from an async context.
-    private static let gate = CommandGate()
-
-    func readPlistFiles(inDirectory path: String, reply: @escaping ([Data]?, String?) -> Void) {
-        guard HelperConstants.isPathAllowed(path) else {
-            reply(nil, "Path not in allowlist: \(path)")
-            return
-        }
-
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(atPath: path) else {
-            reply(nil, "Cannot read directory: \(path)")
-            return
-        }
-
-        var plistData: [Data] = []
-        for file in files where file.hasSuffix(".plist") {
-            let fullPath = (path as NSString).appendingPathComponent(file)
-            // Re-validate the joined path, and read through SafeRead so a symlink
-            // planted inside an allowed directory cannot redirect a root read.
-            guard HelperConstants.isPathAllowed(fullPath) else { continue }
-            if let data = try? SafeRead.data(atPath: fullPath) {
-                plistData.append(data)
-            }
-        }
-
-        reply(plistData, nil)
-    }
+    /// Serializes subprocess work so a burst of requests cannot fork an unbounded
+    /// number of root processes.
+    private static let gate = SerialCommandGate()
 
     func dumpBTM(reply: @escaping (String?, String?) -> Void) {
         runCommand("/usr/bin/sfltool", arguments: ["dumpbtm"], timeout: 20, reply: reply)
-    }
-
-    func listLoadedKexts(reply: @escaping (String?, String?) -> Void) {
-        runCommand("/usr/bin/kmutil", arguments: ["showloaded", "--show", "loaded"],
-                   timeout: 20, reply: reply)
     }
 
     func listConfigurationProfiles(reply: @escaping (String?, String?) -> Void) {
@@ -194,31 +127,17 @@ final class HelperService: NSObject, LaunchAuditHelperProtocol {
                    timeout: 20, reply: reply)
     }
 
-    func checkLaunchdStatus(
-        label: String,
-        domain: String,
-        reply: @escaping (String?, String?) -> Void
-    ) {
-        // Validate against an allowlist rather than stripping characters.
-        //
-        // The previous code removed `;`, `&` and `|` and commented that this
-        // "prevents injection". It did not prevent anything: `Process(arguments:)`
-        // never invokes a shell, so those characters were never dangerous — and the
-        // comment asserted a protection that did not exist, which is worse than no
-        // comment, because the next maintainer would trust it.
-        let labelPattern = #"^[A-Za-z0-9][A-Za-z0-9._\-]{0,255}$"#
-        guard label.range(of: labelPattern, options: .regularExpression) != nil else {
-            reply(nil, "Invalid launchd label")
-            return
+    func listCrontabs(reply: @escaping ([String]?, String?) -> Void) {
+        let directory = HelperConstants.crontabDirectory
+        do {
+            reply(try SafeRead.directoryEntries(atPath: directory) {
+                HelperConstants.normalize($0) == directory
+            }, nil)
+        } catch SafeRead.Failure.cannotOpen(_, errno: ENOENT) {
+            reply([], nil)
+        } catch {
+            reply(nil, error.localizedDescription)
         }
-        let domainPattern = #"^(system|user/[0-9]{1,10}|gui/[0-9]{1,10}|pid/[0-9]{1,10})$"#
-        guard domain.range(of: domainPattern, options: .regularExpression) != nil else {
-            reply(nil, "Invalid launchd domain")
-            return
-        }
-
-        runCommand("/bin/launchctl", arguments: ["print", "\(domain)/\(label)"],
-                   timeout: 10, reply: reply)
     }
 
     func readFileContents(atPath path: String, reply: @escaping (Data?, String?) -> Void) {
@@ -228,7 +147,18 @@ final class HelperService: NSObject, LaunchAuditHelperProtocol {
         }
 
         do {
-            reply(try SafeRead.data(atPath: path), nil)
+            // Validated again on the open descriptor: the check above could be
+            // overtaken by someone swapping the file before it is opened.
+            let data = try SafeRead.data(atPath: HelperConstants.normalize(path)) {
+                HelperConstants.isListed(
+                    HelperConstants.normalize($0),
+                    files: HelperConstants.allowedFiles,
+                    directories: HelperConstants.allowedDirectories
+                )
+            }
+            reply(data, nil)
+        } catch SafeRead.Failure.cannotOpen(_, errno: ENOENT) {
+            reply(nil, nil)
         } catch {
             reply(nil, error.localizedDescription)
         }
@@ -242,9 +172,10 @@ final class HelperService: NSObject, LaunchAuditHelperProtocol {
     /// handling. The previous local implementation called `waitUntilExit()` and
     /// *then* `readDataToEndOfFile()`, which is the classic pipe deadlock: once the
     /// child fills the ~64KB pipe buffer it blocks on write while the parent blocks
-    /// in wait, and the reply block is never invoked. Both `sfltool dumpbtm` and
-    /// `kmutil showloaded` exceed 64KB on a normal Mac, and there was no timeout —
-    /// so a single call could wedge the root daemon until reboot.
+    /// in wait, and the reply block is never invoked. `sfltool
+    /// dumpbtm` exceeds 64KB on a normal Mac, and there was no timeout —
+    /// so a single call could wedge the root daemon until reboot. `ProcessRunner` also
+    /// follows an ignored SIGTERM with SIGKILL.
     private func runCommand(
         _ executable: String,
         arguments: [String],
@@ -256,27 +187,16 @@ final class HelperService: NSObject, LaunchAuditHelperProtocol {
 
         Task {
             do {
-                let output = try await Self.gate.run(
-                    executable, arguments: arguments, timeout: timeout
-                )
+                let output = try await Self.gate.run {
+                    try await ProcessRunner.shared.run(
+                        executable, arguments: arguments, timeout: timeout
+                    )
+                }
                 if replied.claim() { reply(output, nil) }
             } catch {
                 if replied.claim() { reply(nil, error.localizedDescription) }
             }
         }
-    }
-}
-
-/// Serializes command execution inside the helper.
-private actor CommandGate {
-    func run(
-        _ executable: String,
-        arguments: [String],
-        timeout: TimeInterval
-    ) async throws -> String {
-        try await ProcessRunner.shared.run(
-            executable, arguments: arguments, timeout: timeout
-        )
     }
 }
 

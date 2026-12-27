@@ -96,6 +96,118 @@ final class InterpreterTests: XCTestCase {
         XCTAssertEqual(payload, .inlineScript("echo hi"))
     }
 
+    // MARK: - Recognition
+
+    func testRecognizesVersionedAndLessCommonInterpreters() {
+        for path in ["/bin/dash", "/usr/bin/perl5.34", "/opt/homebrew/bin/python3.12",
+                     "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12",
+                     "/x/Python.app/Contents/MacOS/Python", "/opt/homebrew/bin/bash-5.2",
+                     "/usr/bin/tclsh8.5", "/usr/bin/awk", "/usr/bin/expect", "/usr/bin/ssh",
+                     "/usr/bin/nc", "/usr/bin/find", "/usr/bin/vim", "/opt/homebrew/bin/php8.3"] {
+            XCTAssertTrue(Interpreters.isInterpreter(path), path)
+        }
+    }
+
+    func testOrdinaryNamesAreNotMistakenForTools() {
+        for path in ["/Applications/Find.app/Contents/MacOS/Find", "/Library/Vendor/script",
+                     "/usr/local/bin/shield", "/opt/vendor/bin/pythonista-sync",
+                     "/bin/launchctl", "/usr/bin/defaults", "/usr/bin/open"] {
+            XCTAssertFalse(Interpreters.isInterpreter(path), path)
+        }
+    }
+
+    // MARK: - Argument conventions
+
+    func testLaunchdProcessNameIsAlwaysDropped() {
+        func payload(_ arguments: [String]) -> InterpreterPayload? {
+            Interpreters.payload(interpreter: "/bin/sh", arguments: arguments,
+                                 convention: .includesProcessName)
+        }
+        XCTAssertEqual(payload(["kworker", "-c", "x"]), .inlineScript("x"))
+        XCTAssertEqual(payload(["-c", "-c", "x"]), .inlineScript("x"))
+        XCTAssertNil(payload(["/usr/sbin/cron"]))
+    }
+
+    func testCronStyleArgumentsHaveNoProcessName() {
+        XCTAssertEqual(
+            Interpreters.payload(interpreter: "/bin/sh", arguments: ["-c", "x"],
+                                 convention: .argumentsOnly), .inlineScript("x"))
+        // The same through an item, where the convention is worked out.
+        let item = PersistenceItem(category: .cronJobs, name: "x", executablePath: "/bin/sh",
+                                   arguments: ["-c", "x y"])
+        XCTAssertEqual(item.interpretedPayload, .inlineScript("x y"))
+    }
+
+    func testUnknownConventionPrefersTheInlineReading() {
+        XCTAssertEqual(
+            Interpreters.payload(interpreter: "/bin/sh", arguments: ["kworker", "-c", "x"]),
+            .inlineScript("x"))
+        XCTAssertEqual(
+            Interpreters.payload(interpreter: "/bin/sh", arguments: ["/a/run.sh", "--fast"]),
+            .script("/a/run.sh"))
+    }
+
+    // MARK: - Option parsing
+
+    func testOptionGrammar() {
+        let cases: [([String], InterpreterPayload?)] = [
+            (["/bin/sh", "-lc", "x"], .inlineScript("x")),
+            (["/bin/bash", "-euo", "pipefail", "-c", "x"], .inlineScript("x")),
+            (["/bin/bash", "-o", "pipefail", "/a.sh"], .script("/a.sh")),
+            (["/bin/sh", "-c", "-x", "x"], .inlineScript("x")),
+            (["/bin/sh", "-s", "arg"], nil),
+            (["/usr/bin/osascript", "-l", "JavaScript", "-e", "x"], .inlineScript("x")),
+            (["/usr/bin/osascript", "-l", "JavaScript", "/a.js"], .script("/a.js")),
+            (["/usr/bin/python3", "-W", "ignore", "/a.py"], .script("/a.py")),
+            (["/usr/bin/python3", "-Ic", "x"], .inlineScript("x")),
+            (["/usr/bin/python3", "-m", "http.server"], .inlineScript("-m http.server")),
+            (["/usr/bin/perl", "-lane", "x"], .inlineScript("x")),
+            (["/usr/bin/perl", "-MIO::Socket", "/a.pl"], .script("/a.pl")),
+            (["/usr/bin/ruby", "-rsocket", "-e", "x"], .inlineScript("x")),
+            (["node", "--eval=x"], .inlineScript("x")),
+            (["deno", "run", "--allow-net", "/a.ts"], .script("/a.ts")),
+            (["/usr/bin/awk", "-F", ":", "-f", "/a.awk"], .script("/a.awk")),
+        ]
+        for (arguments, expected) in cases {
+            XCTAssertEqual(
+                Interpreters.payload(interpreter: arguments[0], arguments: arguments,
+                                     convention: .includesProcessName),
+                expected, "\(arguments)")
+        }
+    }
+
+    func testWrappersAreUnwrapped() {
+        let inner = ["/bin/sh", "-c", "x"]
+        let wrappers: [[String]] = [
+            ["/usr/bin/arch", "-arm64"], ["/usr/bin/arch", "-arch", "x86_64"],
+            ["/usr/bin/env", "-i"], ["/usr/bin/env", "-u", "HOME", "A=b"],
+            ["/usr/bin/nohup"], ["/usr/bin/sudo", "-u", "root", "-n"],
+            ["/usr/bin/caffeinate", "-i", "-t", "60"], ["/usr/bin/xargs", "-n", "1"],
+            ["/usr/bin/script", "-q", "/dev/null"], ["/usr/bin/nice", "-n", "5"],
+            ["/usr/bin/nohup", "/usr/bin/env", "-i", "/usr/bin/caffeinate"],
+        ]
+        for wrapper in wrappers {
+            let arguments = wrapper + inner
+            XCTAssertEqual(
+                Interpreters.payload(interpreter: arguments[0], arguments: arguments,
+                                     convention: .includesProcessName),
+                .inlineScript("x"), "\(wrapper)")
+        }
+        XCTAssertEqual(
+            Interpreters.payload(interpreter: "/usr/bin/env",
+                                 arguments: ["env", "-S", "sh -c 'a b'"],
+                                 convention: .includesProcessName), .inlineScript("a b"))
+        XCTAssertEqual(
+            Interpreters.payload(interpreter: "/usr/bin/nohup",
+                                 arguments: ["nohup", "/opt/vendor/daemon", "-c", "x"],
+                                 convention: .includesProcessName), .script("/opt/vendor/daemon"))
+    }
+
+    func testDeeplyNestedWrappersTerminate() {
+        let arguments = Array(repeating: "/usr/bin/nohup", count: 500)
+        XCTAssertNil(Interpreters.payload(interpreter: "/usr/bin/nohup", arguments: arguments))
+    }
+
     // MARK: - Item-level integration
 
     func testInterpreterFrontedItemIsNotTreatedAsAppleSoftware() {

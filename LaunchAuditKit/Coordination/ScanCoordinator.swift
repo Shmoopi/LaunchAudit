@@ -16,15 +16,21 @@ public struct ScanOptions: Sendable {
     /// Hard ceiling per scanner. A wedged read degrades one category instead of
     /// hanging the whole run.
     public var perScannerTimeout: TimeInterval
+    /// Ceiling for verifying one code signature. Generous, because validating a
+    /// large app hashes every file in it. An item that exceeds it is reported as
+    /// timed out rather than unsigned.
+    public var perItemVerificationTimeout: TimeInterval
 
     public init(
         categories: Set<PersistenceCategory>? = nil,
         avoidInteractivePrompts: Bool = false,
-        perScannerTimeout: TimeInterval = 30
+        perScannerTimeout: TimeInterval = 30,
+        perItemVerificationTimeout: TimeInterval = 60
     ) {
         self.categories = categories
         self.avoidInteractivePrompts = avoidInteractivePrompts
         self.perScannerTimeout = perScannerTimeout
+        self.perItemVerificationTimeout = perItemVerificationTimeout
     }
 
     public static let `default` = ScanOptions()
@@ -44,14 +50,33 @@ public final class ScanCoordinator: ObservableObject {
     @Published public var progress: ScanProgress = ScanProgress()
     @Published public var lastResult: ScanResult?
 
-    private let signingVerifier = SigningVerifier()
+    /// Checks one signature. Blocking; called on a dedicated queue.
+    typealias Verification = @Sendable (String) -> SigningInfo
+
+    private let signingVerifier: SigningVerifier
+    private let verification: Verification
     private let riskAnalyzer = RiskAnalyzer()
+    private let hostname: @Sendable () -> String
 
     /// All registered scanners.
     public let scanners: [any PersistenceScanner]
 
-    public init(scanners: [any PersistenceScanner]? = nil) {
+    public convenience init(scanners: [any PersistenceScanner]? = nil) {
+        self.init(scanners: scanners, hostname: { LocalHost.name() })
+    }
+
+    /// `hostname` and `verification` are injectable so tests depend on neither the
+    /// machine's name nor its installed software.
+    init(
+        scanners: [any PersistenceScanner]?,
+        hostname: @escaping @Sendable () -> String,
+        verification: Verification? = nil
+    ) {
+        let verifier = SigningVerifier()
         self.scanners = scanners ?? Self.defaultScanners()
+        self.hostname = hostname
+        self.signingVerifier = verifier
+        self.verification = verification ?? { verifier.verify(path: $0) }
     }
 
     /// The standard scanner set. Exposed so tests can build a coordinator around
@@ -97,19 +122,31 @@ public final class ScanCoordinator: ObservableObject {
         ]
     }
 
-    /// Run a scan. Honors task cancellation at every phase boundary.
+    /// Run a scan.
+    ///
+    /// Cancelling the task stops the scan promptly and still returns what was
+    /// found, with `ScanResult.isPartial` set. Those items are risk-assessed like
+    /// any other: returning them raw left a Critical finding labelled Medium.
     ///
     /// Re-entrant calls are rejected: two concurrent scans on one coordinator
     /// interleave their progress counters, and whichever finishes first clears
     /// `isScanning` while the other is still running.
     public func performFullScan(options: ScanOptions = .default) async -> ScanResult {
         guard !isScanning else {
-            return lastResult ?? ScanResult(items: [], errors: [], scanDuration: 0)
+            return lastResult ?? ScanResult(
+                hostname: hostname(), items: [], errors: [], scanDuration: 0,
+                scannedCategories: []
+            )
         }
         isScanning = true
         defer { isScanning = false }
 
         ScanEnvironment.shared.apply(options)
+        // This object, and the shared resolver, outlive a scan in the GUI. Anything
+        // remembered from the last one may have changed since.
+        LaunchdStateResolver.shared.reload()
+        PathUtilities.clearResolutionCache()
+        signingVerifier.clearCache()
         let startTime = Date()
 
         let active = scanners.filter { scanner in
@@ -130,6 +167,7 @@ public final class ScanCoordinator: ObservableObject {
         // the helper unreachable from the GUI in the first place. Each scanner
         // reports its own coverage error if no route works.
         var perScannerTimings: [PersistenceCategory: TimeInterval] = [:]
+        var covered: Set<PersistenceCategory> = []
         await withTaskGroup(of: ScannerOutput.self) { group in
             for scanner in active {
                 group.addTask {
@@ -142,7 +180,18 @@ public final class ScanCoordinator: ObservableObject {
                             category: scanner.category,
                             items: outcome.items,
                             errors: outcome.errors,
-                            duration: Date().timeIntervalSince(started)
+                            duration: Date().timeIntervalSince(started),
+                            didComplete: true
+                        )
+                    } catch is CancellationError {
+                        // The result says it is partial; an error per unfinished
+                        // scanner would bury the ones that mean something.
+                        return ScannerOutput(
+                            category: scanner.category,
+                            items: [],
+                            errors: [],
+                            duration: Date().timeIntervalSince(started),
+                            didComplete: false
                         )
                     } catch is ScanTimeout {
                         return ScannerOutput(
@@ -152,9 +201,11 @@ public final class ScanCoordinator: ObservableObject {
                                 category: scanner.category,
                                 message: "Timed out after \(Int(timeout))s — a path may be "
                                     + "unreadable or a special file (FIFO or device)",
-                                isPermissionDenied: false
+                                isPermissionDenied: false,
+                                lostCoverage: true
                             )],
-                            duration: Date().timeIntervalSince(started)
+                            duration: Date().timeIntervalSince(started),
+                            didComplete: false
                         )
                     } catch {
                         let nsError = error as NSError
@@ -162,13 +213,15 @@ public final class ScanCoordinator: ObservableObject {
                             category: scanner.category,
                             message: error.localizedDescription,
                             isPermissionDenied: nsError.code == Int(EACCES)
-                                || nsError.code == NSFileReadNoPermissionError
+                                || nsError.code == NSFileReadNoPermissionError,
+                            lostCoverage: true
                         )
                         return ScannerOutput(
                             category: scanner.category,
                             items: [],
                             errors: [scanError],
-                            duration: Date().timeIntervalSince(started)
+                            duration: Date().timeIntervalSince(started),
+                            didComplete: false
                         )
                     }
                 }
@@ -178,7 +231,10 @@ public final class ScanCoordinator: ObservableObject {
                 allItems.append(contentsOf: output.items)
                 allErrors.append(contentsOf: output.errors)
                 progress.completedScanners += 1
-                progress.completedCategories.insert(output.category)
+                if output.didComplete {
+                    covered.insert(output.category)
+                    progress.completedCategories.insert(output.category)
+                }
                 progress.itemsFound = allItems.count
                 perScannerTimings[output.category] = output.duration
                 if Task.isCancelled { group.cancelAll() }
@@ -186,40 +242,63 @@ public final class ScanCoordinator: ObservableObject {
         }
         progress.scannerTimings = perScannerTimings
 
-        if Task.isCancelled {
-            return finish(items: allItems, errors: allErrors, start: startTime,
-                          options: options, cancelled: true)
-        }
+        // The helper has done its part; let it exit.
+        await PrivilegeBroker.shared.disconnect()
 
         // Phase 2: verify code signatures in parallel.
-        progress.phase = .verifyingSignatures
-        allItems = await verifySignatures(for: allItems)
-
-        if Task.isCancelled {
-            return finish(items: allItems, errors: allErrors, start: startTime,
-                          options: options, cancelled: true)
+        if !Task.isCancelled {
+            progress.phase = .verifyingSignatures
+            allItems = await verifySignatures(
+                for: allItems, timeout: options.perItemVerificationTimeout
+            )
         }
 
-        // Phase 3: analyze risk.
+        // Sampled here: cancelling during the quick analysis below loses nothing.
+        let wasCancelled = Task.isCancelled
+
+        // Phase 3: analyze risk. Runs even after a cancel, when signatures not yet
+        // checked count as unverified.
         progress.phase = .analyzingRisk
         progress.analysisTotal = allItems.count
         progress.analysisCompleted = 0
-        var analyzed: [PersistenceItem] = []
-        analyzed.reserveCapacity(allItems.count)
-        for item in allItems {
-            analyzed.append(riskAnalyzer.analyze(item))
-            progress.analysisCompleted += 1
-        }
+        let analyzed = await analyzeRisk(of: allItems)
 
         return finish(items: analyzed, errors: allErrors, start: startTime,
-                      options: options, cancelled: false)
+                      covered: covered, cancelled: wasCancelled)
+    }
+
+    /// Assess every item off the main actor: classification stats files, follows
+    /// symlinks and reads directory permissions, which froze the window for the
+    /// length of the phase.
+    private func analyzeRisk(of items: [PersistenceItem]) async -> [PersistenceItem] {
+        let analyzer = riskAnalyzer
+        var analyzed: [PersistenceItem] = []
+        analyzed.reserveCapacity(items.count)
+
+        let batchSize = 100
+        for start in stride(from: 0, to: items.count, by: batchSize) {
+            let batch = Array(items[start..<min(start + batchSize, items.count)])
+            analyzed += await Self.onBackgroundQueue { batch.map(analyzer.analyze) }
+            progress.analysisCompleted = analyzed.count
+        }
+        return analyzed
+    }
+
+    /// Run blocking work on a dispatch thread rather than the main actor or the
+    /// cooperative pool.
+    private nonisolated static func onBackgroundQueue<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            verificationQueue.async { continuation.resume(returning: work()) }
+        }
     }
 
     private func finish(
         items: [PersistenceItem],
         errors: [ScanError],
         start: Date,
-        options: ScanOptions,
+        covered: Set<PersistenceCategory>,
         cancelled: Bool
     ) -> ScanResult {
         var errors = errors
@@ -227,16 +306,21 @@ public final class ScanCoordinator: ObservableObject {
             errors.append(ScanError(
                 category: nil,
                 message: "Scan cancelled before completion — results are partial",
-                isPermissionDenied: false
+                isPermissionDenied: false,
+                lostCoverage: true
             ))
         }
         let result = ScanResult(
+            hostname: hostname(),
             items: items,
             errors: errors,
             scanDuration: Date().timeIntervalSince(start),
             ranAsRoot: PathUtilities.isRoot,
-            scannedCategories: Set((options.categories ?? Set(PersistenceCategory.allCases))),
-            hadAuthoritativeLaunchdState: LaunchdStateResolver.shared.hasAuthoritativeState
+            // What was actually covered, not what was asked for. A scanner that
+            // timed out or was cancelled looked at nothing dependable.
+            scannedCategories: covered,
+            hadAuthoritativeLaunchdState: LaunchdStateResolver.shared.hasAuthoritativeState,
+            isPartial: cancelled
         )
         lastResult = result
         progress.phase = .complete
@@ -249,116 +333,88 @@ public final class ScanCoordinator: ObservableObject {
     /// many launchd jobs share an interpreter. The previous implementation built
     /// one job per item despite a comment claiming otherwise, so it also paid one
     /// `stat` per item.
-    private func verifySignatures(for items: [PersistenceItem]) async -> [PersistenceItem] {
+    ///
+    /// Each check has its own deadline and the phase observes cancellation, so
+    /// neither a wedged file nor a slow one can hold the scan.
+    private func verifySignatures(
+        for items: [PersistenceItem], timeout: TimeInterval
+    ) async -> [PersistenceItem] {
         let maxConcurrency = 12
-        var results = items
 
         // path -> indices of every item that resolves to it.
-        var pathToIndices: [String: [Int]] = [:]
-        for (index, item) in items.enumerated() {
-            // Verify the interpreted script when there is one, so a shell-fronted
-            // item is judged on its payload rather than on /bin/sh; and the bundle
-            // itself when it has no executable.
-            guard let path = item.signatureTargetPath,
-                  PathUtilities.exists(path) else { continue }
-            pathToIndices[path, default: []].append(index)
+        //
+        // Verify the interpreted script when there is one, so a shell-fronted item
+        // is judged on its payload rather than on /bin/sh; and the bundle itself
+        // when it has no executable. Only absolute paths: a bare command name would
+        // be looked up in whatever directory LaunchAudit was started from.
+        let pathToIndices: [String: [Int]] = await Self.onBackgroundQueue {
+            var map: [String: [Int]] = [:]
+            for (index, item) in items.enumerated() {
+                guard let path = item.signatureTargetPath, path.hasPrefix("/"),
+                      PathUtilities.exists(path) else { continue }
+                map[path, default: []].append(index)
+            }
+            return map
         }
+        guard !pathToIndices.isEmpty else { return items }
 
-        guard !pathToIndices.isEmpty else { return results }
-
-        struct Job: Sendable {
-            let path: String
-            let modDate: Date?
-        }
-        let jobs = pathToIndices.keys.map { path in
-            Job(path: path, modDate: PathUtilities.timestamps(for: path).modified)
-        }
-
-        let verifier = self.signingVerifier
-        progress.verificationTotal = jobs.count
+        var results = items
+        var pending = pathToIndices.keys.sorted().makeIterator()
+        let verification = self.verification
+        progress.verificationTotal = pathToIndices.count
         progress.verificationCompleted = 0
 
-        // Verification runs on a dedicated dispatch queue, NOT on the Swift
-        // concurrency cooperative pool.
-        //
-        // `SecStaticCodeCheckValidity` blocks internally on a libdispatch group
-        // while it hashes and validates. Running it from `withTaskGroup` put a
-        // blocking call on every cooperative thread at once, and Security.framework
-        // then could not get a worker thread to finish the work those threads were
-        // waiting on — a self-inflicted deadlock that hung the entire scan. Blocking
-        // a cooperative thread is unsupported; here the threads are ours to block.
-        let counter = ProgressCounter()
-        let verified: [String: SigningInfo] = await withCheckedContinuation { continuation in
-            verificationQueue.async {
-                let slots = DispatchSemaphore(value: maxConcurrency)
-                let group = DispatchGroup()
-                let collected = VerificationResults()
-
-                for job in jobs {
-                    slots.wait()
-                    group.enter()
-                    verificationQueue.async {
-                        let info = verifier.verify(path: job.path, knownModDate: job.modDate)
-                        collected.store(job.path, info)
-                        counter.increment()
-                        slots.signal()
-                        group.leave()
-                    }
+        await withTaskGroup(of: (String, SigningInfo?).self) { group in
+            func startNext() {
+                guard !Task.isCancelled, let path = pending.next() else { return }
+                group.addTask {
+                    (path, await Self.verify(path, using: verification, timeout: timeout))
                 }
-
-                group.wait()
-                continuation.resume(returning: collected.snapshot())
+            }
+            for _ in 0..<maxConcurrency { startNext() }
+            for await (path, info) in group {
+                if let info {
+                    for index in pathToIndices[path] ?? [] { results[index].signingInfo = info }
+                    progress.verificationCompleted += 1
+                }
+                startNext()
             }
         }
-
-        // Mirror the counter into published progress once the phase is done; a
-        // lightweight poller updates it while the phase runs (see `startScan`).
-        progress.verificationCompleted = counter.value
-
-        for (path, info) in verified {
-            for index in pathToIndices[path] ?? [] {
-                results[index].signingInfo = info
-            }
-        }
-
         return results
     }
 
-
-    /// Thread-safe accumulator for verification results.
-    private final class VerificationResults: @unchecked Sendable {
-        private let lock = NSLock()
-        private var storage: [String: SigningInfo] = [:]
-
-        func store(_ path: String, _ info: SigningInfo) {
-            lock.lock()
-            storage[path] = info
-            lock.unlock()
+    /// Check one signature, giving up at `timeout` or on cancellation (`nil`).
+    ///
+    /// The check itself runs on a dedicated dispatch queue, NOT on the Swift
+    /// concurrency cooperative pool. `SecStaticCodeCheckValidity` blocks internally
+    /// on a libdispatch group while it hashes and validates. Running it from a task
+    /// put a blocking call on every cooperative thread at once, and
+    /// Security.framework then could not get a worker thread to finish the work
+    /// those threads were waiting on — a self-inflicted deadlock that hung the
+    /// entire scan. Here the threads are ours to block, and the task only waits.
+    ///
+    /// Security.framework offers no way to interrupt a check, so one that overruns
+    /// is abandoned on its thread.
+    private nonisolated static func verify(
+        _ path: String, using verification: @escaping Verification, timeout: TimeInterval
+    ) async -> SigningInfo? {
+        let once = ContinuationGuard<SigningInfo?>()
+        let result = try? await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                once.install(continuation)
+                verificationQueue.async {
+                    once.resume(with: .success(verification(path)))
+                }
+                // A timer, not the concurrent queue: abandoned checks can use up
+                // that queue's threads.
+                verificationTimerQueue.asyncAfter(deadline: .now() + timeout) {
+                    once.resume(with: .success(.failure(.timedOut)))
+                }
+            }
+        } onCancel: {
+            once.resume(with: .success(nil))
         }
-
-        func snapshot() -> [String: SigningInfo] {
-            lock.lock()
-            defer { lock.unlock() }
-            return storage
-        }
-    }
-
-    /// Thread-safe completion counter, read by the progress poller.
-    final class ProgressCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var count = 0
-
-        func increment() {
-            lock.lock()
-            count += 1
-            lock.unlock()
-        }
-
-        var value: Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return count
-        }
+        return result ?? nil
     }
 
     // MARK: - Timeout helper
@@ -374,51 +430,35 @@ public final class ScanCoordinator: ObservableObject {
     /// would wait for it forever and the timeout would accomplish nothing.
     ///
     /// Running the work as an unstructured task lets the timeout return while the
-    /// stuck task is merely cancelled and abandoned.
-    static func withTimeout<T: Sendable>(
+    /// stuck task is merely cancelled and abandoned. The same applies when the
+    /// caller is cancelled: it gets `CancellationError` immediately, instead of
+    /// waiting for the slowest scanner to notice.
+    nonisolated static func withTimeout<T: Sendable>(
         seconds: TimeInterval,
         _ work: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        let state = TimeoutState<T>()
-
-        return try await withCheckedThrowingContinuation { continuation in
-            let workTask = Task {
-                do {
-                    let value = try await work()
-                    state.finish(continuation, .success(value))
-                } catch {
-                    state.finish(continuation, .failure(error))
-                }
-            }
-
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                if state.finish(continuation, .failure(ScanTimeout())) {
-                    workTask.cancel()
-                }
+        let once = ContinuationGuard<T>()
+        let workTask = Task {
+            do {
+                once.resume(with: .success(try await work()))
+            } catch {
+                once.resume(with: .failure(error))
             }
         }
-    }
+        // `ContinuationGuard` cancels this once there is a result; otherwise every
+        // scanner left a task asleep for the rest of its timeout.
+        once.setTimeout(Task {
+            do {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            } catch { return }
+            if once.resume(with: .failure(ScanTimeout())) { workTask.cancel() }
+        })
 
-    /// One-shot resumption guard shared by the work and timeout tasks.
-    private final class TimeoutState<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var resumed = false
-
-        @discardableResult
-        func finish(
-            _ continuation: CheckedContinuation<T, Error>,
-            _ result: Result<T, Error>
-        ) -> Bool {
-            lock.lock()
-            if resumed {
-                lock.unlock()
-                return false
-            }
-            resumed = true
-            lock.unlock()
-            continuation.resume(with: result)
-            return true
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { once.install($0) }
+        } onCancel: {
+            once.resume(with: .failure(CancellationError()))
+            workTask.cancel()
         }
     }
 }
@@ -433,11 +473,19 @@ private let verificationQueue = DispatchQueue(
     attributes: .concurrent
 )
 
+/// Serial, so it has a thread of its own whatever `verificationQueue` is doing.
+private let verificationTimerQueue = DispatchQueue(
+    label: "net.shmoopi.launchaudit.verification-timer",
+    qos: .userInitiated
+)
+
 private struct ScannerOutput: Sendable {
     let category: PersistenceCategory
     let items: [PersistenceItem]
     let errors: [ScanError]
     let duration: TimeInterval
+    /// False when the scanner timed out, threw or was cancelled.
+    let didComplete: Bool
 }
 
 public struct ScanProgress: Sendable {
@@ -454,14 +502,6 @@ public struct ScanProgress: Sendable {
     /// Useful for spotting the slowest scanners on a given system without
     /// requiring an external profiler.
     public var scannerTimings: [PersistenceCategory: TimeInterval] = [:]
-
-    /// Top-N scanners by duration, descending. Convenient for diagnostics.
-    public func slowestScanners(limit: Int = 5) -> [(PersistenceCategory, TimeInterval)] {
-        scannerTimings
-            .sorted { $0.value > $1.value }
-            .prefix(limit)
-            .map { ($0.key, $0.value) }
-    }
 
     /// Fraction of the whole scan completed.
     ///

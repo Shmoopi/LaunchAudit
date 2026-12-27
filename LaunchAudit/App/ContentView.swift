@@ -1,57 +1,41 @@
 import SwiftUI
 
 struct ContentView: View {
-    @EnvironmentObject var viewModel: ScanViewModel
-    @State private var selection: SidebarSelection? = .dashboard
-    @State private var selectedItem: PersistenceItem?
-    @State private var showInspector = false
-
-    /// Persists across launches — the welcome sheet only appears once.
-    @AppStorage("hasSeenWelcome") private var hasSeenWelcome = false
-    @State private var showWelcomeSheet = false
+    @Environment(ScanViewModel.self) private var viewModel
 
     var body: some View {
+        @Bindable var viewModel = viewModel
         mainContent
             .navigationTitle("LaunchAudit")
             .navigationSubtitle(subtitle)
-            .sheet(isPresented: $showWelcomeSheet) {
-                WelcomeView(
-                    onBeginScan: {
-                        hasSeenWelcome = true
-                        showWelcomeSheet = false
-                        viewModel.startScanTask()
-                    },
-                    onDismiss: {
-                        // Declining is not a dead end: the window opens, empty, and
-                        // the user can scan whenever they are ready.
-                        hasSeenWelcome = true
-                        showWelcomeSheet = false
-                    }
-                )
-            }
-            .onAppear {
-                // Only the first launch is automatic. Scanning on every window
-                // appearance meant the app shelled out to `ps`, `osascript` and
-                // `profiles` — and registered a root daemon — before the user had
-                // asked for anything.
-                if !hasSeenWelcome { showWelcomeSheet = true }
+            .sheet(isPresented: $viewModel.isWelcomePresented) { WelcomeView() }
+            .sheet(isPresented: $viewModel.isExportPresented) { ExportView() }
+            .modifier(HelperDialogs())
+            // Only the first launch shows anything by itself. Scanning on every
+            // window appearance meant the app shelled out to `ps`, `osascript` and
+            // `profiles` before the user had asked for anything.
+            .onAppear { viewModel.presentWelcomeIfNeeded() }
+            .task { await viewModel.refreshHelperStatus() }
+            // The helper is approved in System Settings, so look again on return.
+            .onReceive(NotificationCenter.default.publisher(
+                for: NSApplication.didBecomeActiveNotification
+            )) { _ in
+                Task { await viewModel.refreshHelperStatus() }
             }
     }
 
-    /// Plain text only: `navigationSubtitle` does not render Markdown, so the
-    /// previous `^[N item](inflect: true)` appeared literally in the title bar.
-    /// The item count is already on the sidebar badge and the dashboard, so the
-    /// subtitle just says when the results are from.
+    /// Plain text only: `navigationSubtitle` does not render Markdown.
     private var subtitle: String {
+        if viewModel.isCancelling { return "Stopping…" }
         if viewModel.isScanning { return "Scanning…" }
         guard let result = viewModel.lastResult else { return "" }
         let time = result.scanDate.formatted(date: .abbreviated, time: .shortened)
-        return "Last scanned \(time)"
+        return result.isPartial ? "Partial scan, \(time)" : "Last scanned \(time)"
     }
 
     private var mainContent: some View {
         NavigationSplitView {
-            SidebarView(selection: $selection)
+            SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 250)
         } detail: {
             // The inspector is our own trailing panel inside the detail column,
@@ -64,32 +48,11 @@ struct ContentView: View {
             // Update Constraints in Window passes than there are views in the
             // window". This panel shares the column's space and never resizes
             // the window.
-            TrailingInspector(isPresented: showInspector) {
+            TrailingInspector(isPresented: viewModel.isInspectorPresented) {
                 detailContent
-                    .safeAreaInset(edge: .top, spacing: 0) {
-                        VStack(spacing: 0) {
-                            if viewModel.isScanning {
-                                ScanProgressBar(progress: viewModel.scanProgress)
-                                Divider()
-                            }
-                            // There is nothing to filter before the first scan;
-                            // the bar used to sit over the "No Scan Yet" placeholder.
-                            if viewModel.lastResult != nil, viewModel.hasActiveFilters {
-                                activeFilterBar
-                                Divider()
-                            }
-                        }
-                    }
+                    .edgeBar(.top) { bars }
             } panel: {
-                if let item = selectedItem {
-                    ItemDetailView(item: item)
-                } else {
-                    ContentUnavailableView(
-                        "No Selection",
-                        systemImage: "doc.text.magnifyingglass",
-                        description: Text("Select an item to view its details.")
-                    )
-                }
+                inspectorContent
             }
             // A fixed minimum, independent of the content. Several detail views
             // contain wrapping text whose height depends on the width it is
@@ -99,76 +62,124 @@ struct ContentView: View {
             .frame(minWidth: 420, maxWidth: .infinity, minHeight: 300, maxHeight: .infinity)
         }
         .toolbar { toolbarContent }
-        .sheet(isPresented: $viewModel.showExportSheet) {
-            ExportView().environmentObject(viewModel)
-        }
-        .onChange(of: selectedItem?.id) { _, newValue in
-            // Selecting a row with the inspector closed used to produce no visible
-            // change at all.
-            if newValue != nil && !showInspector { showInspector = true }
-        }
-        .onChange(of: viewModel.searchText) { _, query in
-            // Typing a global query should show global results.
-            if !query.isEmpty, selection == .dashboard { selection = .allItems }
-        }
     }
 
     @ViewBuilder
     private var detailContent: some View {
-        switch selection {
+        switch viewModel.sidebarSelection {
         case .dashboard, nil:
-            DashboardView(selection: $selection, selectedItem: $selectedItem)
+            DashboardView()
         case .allItems:
-            ItemListView(scope: .everything, selectedItem: $selectedItem)
+            ItemListView(scope: .everything)
         case .category(let category):
-            ItemListView(scope: .category(category), selectedItem: $selectedItem)
+            ItemListView(scope: .category(category))
         }
     }
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            // One button whose label swaps between Scan and Stop, so the toolbar
-            // never changes shape mid-scan. The progress itself is drawn below the
-            // toolbar by `ScanProgressBar`; a 120pt linear bar crammed into this
-            // item overflowed its toolbar capsule.
-            if viewModel.isScanning {
-                Button {
-                    viewModel.cancelScan()
-                } label: {
-                    Label("Stop Scan", systemImage: "stop.circle")
-                }
-                .help("Stop the scan and keep what has been found so far")
-            } else {
-                Button {
-                    viewModel.startScanTask()
-                } label: {
-                    Label("Scan", systemImage: "arrow.clockwise")
-                }
-                .help("Run a new scan")
-            }
+    @ViewBuilder
+    private var inspectorContent: some View {
+        let items = viewModel.selectedItems
+        if items.count > 1 {
+            MultipleSelectionView(items: items)
+        } else if let item = items.first {
+            ItemDetailView(item: item)
+                // A new item starts at the top. The same item from a newer scan has
+                // the same stable ID, and keeps its place.
+                .id(item.stableID)
+        } else {
+            ContentUnavailableView(
+                "No Selection",
+                systemImage: "doc.text.magnifyingglass",
+                description: Text("Select an item to view its details.")
+            )
+        }
+    }
 
-            Menu {
-                Toggle("Hide Apple System Items", isOn: $viewModel.hideAppleSigned)
-                Toggle("Hide Empty Categories", isOn: $viewModel.hideEmptyCategories)
-                Divider()
-                Toggle("Unsigned Only", isOn: $viewModel.showOnlyUnsigned)
-                Toggle("Third-Party Only", isOn: $viewModel.showOnlyThirdParty)
-                Divider()
-                Picker("Minimum Risk", selection: $viewModel.minimumRiskFilter) {
-                    Text("Any Risk").tag(RiskLevel?.none)
-                    ForEach(RiskLevel.allCases.reversed(), id: \.self) { level in
-                        // "Low" on its own reads as "only Low"; the filter is a floor.
-                        Text("\(level.displayName) and above").tag(Optional(level))
+    // MARK: - Bars
+
+    private var isShowingDashboard: Bool {
+        viewModel.sidebarSelection == .dashboard || viewModel.sidebarSelection == nil
+    }
+
+    /// Strips under the toolbar: progress, what is wrong with the results on
+    /// screen, and which filters explain the numbers.
+    private var bars: some View {
+        VStack(spacing: 0) {
+            if viewModel.isScanning {
+                ScanProgressBar(progress: viewModel.scanProgress)
+            }
+            if let result = viewModel.lastResult {
+                if result.isPartial {
+                    MessageStrip(
+                        text: partialText(result),
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: RiskLevel.medium.glyphColor
+                    ) {
+                        Button("Scan Again") { viewModel.startScan() }
+                            .disabled(viewModel.isScanning)
                     }
                 }
-                .pickerStyle(.inline)
-            } label: {
-                Label("Filter", systemImage: viewModel.hasActiveFilters
-                      ? "line.3.horizontal.decrease.circle.fill"
-                      : "line.3.horizontal.decrease.circle")
             }
-            .help("Filter which items are shown")
+            if let notice = viewModel.notice {
+                MessageStrip(text: notice, symbol: "info.circle") {
+                    Button("Dismiss") { viewModel.notice = nil }
+                }
+            }
+            // There is nothing to filter before the first scan.
+            if viewModel.lastResult != nil {
+                if isShowingDashboard {
+                    // Only the Apple filter applies to the dashboard's numbers, so
+                    // only that one is offered as an explanation for them.
+                    if viewModel.filter.hideApple {
+                        MessageStrip(text: "Apple system items hidden",
+                                     symbol: "line.3.horizontal.decrease.circle.fill") {
+                            Button("Show Them") { viewModel.filter.hideApple = false }
+                        }
+                    }
+                } else if viewModel.hasActiveFilters {
+                    MessageStrip(
+                        text: viewModel.activeFilterDescriptions.joined(separator: " · "),
+                        symbol: "line.3.horizontal.decrease.circle.fill"
+                    ) {
+                        Button("Clear Filters") { viewModel.clearFilters() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func partialText(_ result: ScanResult) -> String {
+        let total = PersistenceCategory.allCases.count
+        let checked = result.scannedCategories.count
+        return "Partial scan — stopped before completion. " + (checked < total
+            ? "\(checked) of \(total) categories were checked."
+            : "Some code signatures were not checked.")
+    }
+
+    // MARK: - Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        @Bindable var viewModel = viewModel
+
+        // Last to go into the overflow menu: a running scan must stay stoppable.
+        if #available(macOS 26.1, *) {
+            ToolbarItem(placement: .primaryAction) { scanButton }
+                .visibilityPriority(.high)
+        } else {
+            ToolbarItem(placement: .primaryAction) { scanButton }
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            FilterMenu(viewModel: viewModel)
+
+            Button {
+                viewModel.presentExport()
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .help("Export the scan results")
+            .disabled(viewModel.lastResult == nil)
         }
 
         // Search is global — it used to look only inside the selected category,
@@ -181,42 +192,115 @@ struct ContentView: View {
         // window toolbar.
         ToolbarItem(placement: .primaryAction) {
             ToolbarSearchField(text: $viewModel.searchText,
-                               prompt: "Name, path, label, or developer")
+                               prompt: "Search all items",
+                               focusRequests: viewModel.searchFocusRequests)
                 .frame(minWidth: 160, idealWidth: 240, maxWidth: 280)
+                .help("Search names, paths, arguments, developers, team IDs, findings and metadata")
+        }
+
+        // Without it the field and the button share one glass capsule.
+        if #available(macOS 26, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
         }
 
         ToolbarItem(placement: .primaryAction) {
-            Toggle(isOn: $showInspector) {
+            Toggle(isOn: $viewModel.isInspectorPresented) {
                 Label("Inspector", systemImage: "sidebar.trailing")
             }
             .toggleStyle(.button)
-            .help("Toggle the detail inspector")
+            .help(viewModel.isInspectorPresented ? "Hide the inspector" : "Show the inspector")
         }
     }
 
-    /// Shown only when a filter is active, so the numbers on screen can always be
-    /// explained. Previously the dashboard silently reflected filters with no
-    /// indication of why its counts had changed.
-    private var activeFilterBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "line.3.horizontal.decrease.circle.fill")
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-
-            Text(viewModel.activeFilterDescriptions.joined(separator: " · "))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-
-            Spacer(minLength: 0)
-
-            Button("Clear Filters") { viewModel.clearFilters() }
-                .controlSize(.small)
+    /// One button whose label swaps between Scan and Stop, so the toolbar never
+    /// changes shape mid-scan.
+    @ViewBuilder
+    private var scanButton: some View {
+        if viewModel.isScanning {
+            Button { viewModel.cancelScan() } label: {
+                Label(viewModel.isCancelling ? "Stopping…" : "Stop Scan", systemImage: "stop.circle")
+            }
+            .disabled(viewModel.isCancelling)
+            .help(viewModel.isCancelling ? "Stopping…" : "Stop the scan")
+        } else {
+            Button { viewModel.startScan() } label: {
+                Label("Scan", systemImage: "arrow.clockwise")
+            }
+            .help("Run a new scan")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
-        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The toolbar's Filter menu.
+private struct FilterMenu: View {
+    @Bindable var viewModel: ScanViewModel
+
+    var body: some View {
+        Menu {
+            Toggle("Hide Apple System Items", isOn: $viewModel.filter.hideApple)
+            Toggle("Hide Empty Categories", isOn: $viewModel.hideEmptyCategories)
+            Divider()
+            Picker("Risk", selection: $viewModel.filter.risk) {
+                Text("Any Risk").tag(RiskFilter.any)
+                ForEach(RiskLevel.allCases.dropFirst().reversed(), id: \.self) { level in
+                    // "Low" on its own reads as "only Low"; the filter is a floor.
+                    Text("\(level.displayName) and Above").tag(RiskFilter.atLeast(level))
+                }
+                // Set from the dashboard; listed so the menu shows what is active.
+                if case .exactly(let level) = viewModel.filter.risk {
+                    Text("\(level.displayName) Only").tag(RiskFilter.exactly(level))
+                }
+            }
+            Picker("Signature", selection: $viewModel.filter.signing) {
+                ForEach(SigningFilter.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }
+            Picker("Developer", selection: $viewModel.filter.developer) {
+                ForEach(DeveloperFilter.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }
+            Divider()
+            Button("Clear All Filters") { viewModel.clearFilters() }
+                .disabled(!viewModel.hasActiveFilters)
+        } label: {
+            Label("Filter", systemImage: viewModel.hasActiveFilters
+                  ? "line.3.horizontal.decrease.circle.fill"
+                  : "line.3.horizontal.decrease.circle")
+        }
+        .help("Filter which items are shown")
+    }
+}
+
+/// Alerts, and the questions asked before installing or removing the helper.
+private struct HelperDialogs: ViewModifier {
+    @Environment(ScanViewModel.self) private var viewModel
+
+    func body(content: Content) -> some View {
+        @Bindable var viewModel = viewModel
+        content
+            .alert("Turn On the Privileged Helper?",
+                   isPresented: $viewModel.isConfirmingHelperInstall) {
+                Button("Turn On") { Task { await viewModel.turnOnHelper() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Only administrators can read \(HelperWording.readsSentence).\n\n"
+                     + "\(HelperWording.behavior)\n\n\(HelperWording.approval)")
+            }
+            .alert("Remove the Privileged Helper?",
+                   isPresented: $viewModel.isConfirmingHelperRemoval) {
+                Button("Remove", role: .destructive) { Task { await viewModel.removeHelper() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Scans will no longer include \(HelperWording.readsSentence). LaunchAudit "
+                     + "will not install the helper again unless you turn it back on.")
+            }
+            .alert(
+                viewModel.alert?.title ?? "",
+                isPresented: Binding { viewModel.alert != nil } set: { if !$0 { viewModel.alert = nil } },
+                presenting: viewModel.alert
+            ) { _ in
+                Button("OK") {}
+            } message: { alert in
+                Text(alert.message)
+            }
     }
 }
 
@@ -225,34 +309,34 @@ struct ContentView: View {
 /// Observes `ScanProgressModel` directly so its updates redraw only this strip,
 /// not the window around it.
 struct ScanProgressBar: View {
-    @ObservedObject var progress: ScanProgressModel
+    let progress: ScanProgressModel
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text(progress.statusText)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        BarStrip {
+            HStack(spacing: 10) {
+                Text(progress.statusText)
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-            ProgressView(value: progress.fractionComplete)
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-                .frame(width: 140)
+                ProgressView(value: progress.fractionComplete)
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+                    .frame(minWidth: 40, maxWidth: 140)
 
-            Text(progress.fractionComplete, format: .percent.precision(.fractionLength(0)))
-                .font(.callout)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .frame(width: 40, alignment: .trailing)
+                Text(progress.fractionComplete, format: .percent.precision(.fractionLength(0)))
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, alignment: .trailing)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(progress.statusText)
-        .accessibilityValue(Text(progress.fractionComplete, format: .percent))
+        .accessibilityValue(Text(progress.fractionComplete, format: .percent.precision(.fractionLength(0))))
     }
 }
 
@@ -268,7 +352,7 @@ struct TrailingInspector<Content: View, Panel: View>: View {
 
     @AppStorage("inspectorWidth") private var storedWidth: Double = 380
     @State private var dragStartWidth: Double?
-    @State private var cursorPushed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let panelRange: ClosedRange<Double> = 300...560
     /// Space always left for the main content when the panel is open.
@@ -286,15 +370,14 @@ struct TrailingInspector<Content: View, Panel: View>: View {
                     panel
                         .frame(width: panelWidth(storedWidth, available: available))
                         .frame(maxHeight: .infinity)
-                        .background(.background)
-                        .transition(.move(edge: .trailing))
+                        .modifier(InspectorBackground())
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing))
                         .accessibilityElement(children: .contain)
                         .accessibilityLabel("Inspector")
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: isPresented)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isPresented)
         }
-        .onDisappear(perform: popCursor)
     }
 
     private func panelWidth(_ proposed: Double, available: Double) -> Double {
@@ -305,48 +388,109 @@ struct TrailingInspector<Content: View, Panel: View>: View {
 
     /// The divider doubles as the drag handle; the hit area is wider than the line.
     private func resizeHandle(available: Double) -> some View {
-        Divider()
+        let width = panelWidth(storedWidth, available: available)
+        func resize(by delta: Double) {
+            storedWidth = panelWidth(width + delta, available: available)
+        }
+        return Divider()
             .overlay {
                 Color.clear
                     .frame(width: 8)
                     .contentShape(Rectangle())
-                    .onHover { inside in
-                        if inside, !cursorPushed {
-                            NSCursor.resizeLeftRight.push()
-                            cursorPushed = true
-                        } else if !inside, dragStartWidth == nil {
-                            popCursor()
-                        }
-                    }
+                    .modifier(ColumnResizePointer(isDragging: dragStartWidth != nil))
                     .gesture(
                         DragGesture(minimumDistance: 1, coordinateSpace: .global)
                             .onChanged { value in
-                                let start = dragStartWidth ?? panelWidth(storedWidth, available: available)
+                                let start = dragStartWidth ?? width
                                 dragStartWidth = start
                                 storedWidth = panelWidth(start - value.translation.width, available: available)
                             }
-                            .onEnded { _ in
-                                dragStartWidth = nil
-                                popCursor()
-                            }
+                            .onEnded { _ in dragStartWidth = nil }
                     )
+                    // Reachable by Tab when keyboard navigation is on.
+                    .focusable(interactions: .activate)
+                    .onKeyPress(.leftArrow) { resize(by: 20); return .handled }
+                    .onKeyPress(.rightArrow) { resize(by: -20); return .handled }
+                    .accessibilityElement()
+                    .accessibilityLabel("Inspector width")
+                    .accessibilityValue("\(Int(width)) points")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: resize(by: 20)
+                        case .decrement: resize(by: -20)
+                        @unknown default: break
+                        }
+                    }
             }
-            .accessibilityHidden(true)
+            // Above the panel, whose background would cover half the hit area.
+            .zIndex(1)
     }
+}
 
-    private func popCursor() {
-        if cursorPushed {
-            NSCursor.pop()
-            cursorPushed = false
+/// The material behind the inspector.
+///
+/// The panel is laid out by hand, so nothing gives it the background a system
+/// inspector gets. It is a surface beside the content rather than a control
+/// floating over it, so on macOS 26 it is a thin material, not glass.
+private struct InspectorBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content.background(.thinMaterial)
+        } else {
+            content.background(.regularMaterial)
         }
     }
 }
 
+/// The left-right resize pointer.
+private struct ColumnResizePointer: ViewModifier {
+    let isDragging: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.pointerStyle(.columnResize)
+        } else {
+            content.modifier(PushedResizeCursor(isDragging: isDragging))
+        }
+    }
+}
+
+/// `pointerStyle` for macOS 14, balancing every push of the cursor with a pop.
+private struct PushedResizeCursor: ViewModifier {
+    let isDragging: Bool
+    @State private var isPushed = false
+    @State private var isHovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { isHovering = $0; update() }
+            .onChange(of: isDragging) { update() }
+            .onDisappear { isHovering = false; pop() }
+    }
+
+    private func update() {
+        if isHovering || isDragging {
+            guard !isPushed else { return }
+            NSCursor.resizeLeftRight.push()
+            isPushed = true
+        } else {
+            pop()
+        }
+    }
+
+    private func pop() {
+        guard isPushed else { return }
+        NSCursor.pop()
+        isPushed = false
+    }
+}
+
 /// The native `NSSearchField` as a toolbar item: system look, clear button, and
-/// Escape to clear. ⌘F focuses it, as it did when it came from `.searchable`.
+/// Escape to clear. Edit > Find focuses it by incrementing `focusRequests`.
 struct ToolbarSearchField: NSViewRepresentable {
     @Binding var text: String
     let prompt: String
+    let focusRequests: Int
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
@@ -357,7 +501,7 @@ struct ToolbarSearchField: NSViewRepresentable {
         field.target = context.coordinator
         field.action = #selector(Coordinator.searchFieldChanged(_:))
         context.coordinator.field = field
-        context.coordinator.installFindShortcut()
+        context.coordinator.handledFocusRequests = focusRequests
         return field
     }
 
@@ -365,10 +509,14 @@ struct ToolbarSearchField: NSViewRepresentable {
         context.coordinator.text = $text
         // Keep in step with changes made elsewhere, such as Clear Filters.
         if field.stringValue != text { field.stringValue = text }
-    }
-
-    static func dismantleNSView(_ field: NSSearchField, coordinator: Coordinator) {
-        coordinator.removeFindShortcut()
+        if context.coordinator.handledFocusRequests != focusRequests {
+            context.coordinator.handledFocusRequests = focusRequests
+            // Not during a view update: taking focus can change view state.
+            DispatchQueue.main.async { [weak field] in
+                guard let field else { return }
+                field.window?.makeFirstResponder(field)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
@@ -377,7 +525,7 @@ struct ToolbarSearchField: NSViewRepresentable {
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var text: Binding<String>
         weak var field: NSSearchField?
-        private var monitor: Any?
+        var handledFocusRequests = 0
 
         init(text: Binding<String>) { self.text = text }
 
@@ -387,30 +535,6 @@ struct ToolbarSearchField: NSViewRepresentable {
 
         @objc func searchFieldChanged(_ sender: NSSearchField) {
             text.wrappedValue = sender.stringValue
-        }
-
-        /// ⌘F in this field's window moves focus to it. A local monitor sees the
-        /// key before menu key equivalents, so it does not depend on what the Edit
-        /// menu's Find item is wired to.
-        func installFindShortcut() {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                      event.charactersIgnoringModifiers == "f"
-                else { return event }
-                let windowNumber = event.windowNumber
-                let handled = MainActor.assumeIsolated { () -> Bool in
-                    guard let field = self?.field, let window = field.window,
-                          window.windowNumber == windowNumber
-                    else { return false }
-                    return window.makeFirstResponder(field)
-                }
-                return handled ? nil : event
-            }
-        }
-
-        func removeFindShortcut() {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
         }
     }
 }

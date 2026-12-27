@@ -55,23 +55,11 @@ extension PersistenceScanner {
     /// Build a `ScanError` for a failure against a specific path, preserving the
     /// distinction between "denied" and "broken" so the UI can tell the user
     /// which categories need privileges.
-    func scanError(_ error: Error, path: String? = nil) -> ScanError {
-        if let failure = error as? SafeRead.Failure {
-            return ScanError(
-                category: category,
-                path: path,
-                message: failure.localizedDescription,
-                isPermissionDenied: failure.isPermissionDenied
-            )
-        }
-        let nsError = error as NSError
-        let denied = (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EACCES))
-            || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoPermissionError)
-        return ScanError(
-            category: category,
-            path: path,
-            message: error.localizedDescription,
-            isPermissionDenied: denied
+    func scanError(
+        _ error: Error, path: String? = nil, lostCoverage: Bool? = nil
+    ) -> ScanError {
+        ScanErrorFactory.make(
+            error, category: category, path: path, lostCoverage: lostCoverage
         )
     }
 
@@ -83,7 +71,12 @@ extension PersistenceScanner {
         includeHidden: Bool = false,
         includeDirectories: Bool = false
     ) -> ([String], [ScanError]) {
-        guard PathUtilities.exists(directory) else { return ([], []) }
+        switch PathStatus.of(directory) {
+        case .present: break
+        case .absent: return ([], [])
+        case .inaccessible(let code):
+            return ([], [ScanErrorFactory.make(errno: code, category: category, path: directory)])
+        }
         do {
             let names = try FileManager.default.contentsOfDirectory(atPath: directory)
             var paths = names
@@ -105,10 +98,14 @@ extension PersistenceScanner {
 /// Base helper for scanners that enumerate plist files in directories.
 public struct DirectoryPlistScanner: Sendable {
     private let parser = PlistParser()
+    private let overrides: LaunchdStateResolver
 
-    public init() {}
+    public init() { self.init(overrides: .shared) }
 
-    /// Scan directories for plist files and parse each one.
+    init(overrides: LaunchdStateResolver) { self.overrides = overrides }
+
+    /// Scan directories for plist files and parse each one. Dot-prefixed plists
+    /// are included: a silent skip here is a free hiding place.
     ///
     /// `loadContext` is what `RunAtLoad` means in the enclosing domain — `.boot`
     /// for `LaunchDaemons`, `.login` for `LaunchAgents`. It used to be accepted
@@ -122,24 +119,26 @@ public struct DirectoryPlistScanner: Sendable {
     ) -> ([PersistenceItem], [ScanError]) {
         var items: [PersistenceItem] = []
         var errors: [ScanError] = []
-        let overrides = LaunchdStateResolver.shared
 
         for directory in directories {
-            guard PathUtilities.exists(directory) else { continue }
+            switch PathStatus.of(directory) {
+            case .present: break
+            case .absent: continue
+            case .inaccessible(let code):
+                errors.append(ScanErrorFactory.make(
+                    errno: code, category: category, path: directory
+                ))
+                continue
+            }
 
             let plistPaths: [String]
             do {
                 plistPaths = try FileManager.default.contentsOfDirectory(atPath: directory)
-                    .filter { !$0.hasPrefix(".") && ($0 as NSString).pathExtension == "plist" }
+                    .filter { ($0 as NSString).pathExtension == "plist" }
                     .map { (directory as NSString).appendingPathComponent($0) }
             } catch {
-                let nsError = error as NSError
-                errors.append(ScanError(
-                    category: category,
-                    path: directory,
-                    message: error.localizedDescription,
-                    isPermissionDenied: nsError.code == NSFileReadNoPermissionError
-                        || nsError.code == Int(EACCES)
+                errors.append(ScanErrorFactory.make(
+                    error, category: category, path: directory
                 ))
                 continue
             }
@@ -161,7 +160,7 @@ public struct DirectoryPlistScanner: Sendable {
                     let enabled = overrides.isEnabled(
                         label: info.label,
                         plistDisabledKey: info.disabled,
-                        owner: owner
+                        domain: LaunchdDomain(category: category, owner: owner)
                     )
 
                     var item = PersistenceItem(
@@ -180,23 +179,28 @@ public struct DirectoryPlistScanner: Sendable {
                         rawMetadata: info.rawDictionary
                     )
                     if let note = enabled.note {
-                        item.riskReasons.append(note)
+                        if enabled.isEnabled {
+                            item.riskReasons.append(note)
+                        } else {
+                            // Someone turned the job off. That is not a finding.
+                            item.riskMitigations.append(note)
+                        }
+                    }
+                    // launchd does not skip dotfiles, but Finder and `ls` do.
+                    if PathUtilities.isHidden(path) {
+                        item.riskReasons.append(
+                            "Dot-prefixed plist: hidden from Finder and `ls`, but "
+                                + "launchd can still load it"
+                        )
                     }
                     items.append(item)
                 } catch {
-                    let isPermission: Bool
-                    if let failure = error as? SafeRead.Failure {
-                        isPermission = failure.isPermissionDenied
-                    } else {
-                        let nsError = error as NSError
-                        isPermission = nsError.domain == NSPOSIXErrorDomain
-                            && nsError.code == Int(EACCES)
-                    }
-                    errors.append(ScanError(
-                        category: category,
-                        path: path,
-                        message: error.localizedDescription,
-                        isPermissionDenied: isPermission
+                    // `._x.plist` is an AppleDouble sidecar full of resource-fork
+                    // bytes. If it does not parse, launchd cannot load it either.
+                    if (path as NSString).lastPathComponent.hasPrefix("._"),
+                       !(error is SafeRead.Failure) { continue }
+                    errors.append(ScanErrorFactory.make(
+                        error, category: category, path: path
                     ))
                 }
             }
@@ -250,7 +254,15 @@ public struct DirectoryBundleScanner: Sendable {
         var errors: [ScanError] = []
 
         for directory in directories {
-            guard PathUtilities.exists(directory) else { continue }
+            switch PathStatus.of(directory) {
+            case .present: break
+            case .absent: continue
+            case .inaccessible(let code):
+                errors.append(ScanErrorFactory.make(
+                    errno: code, category: category, path: directory
+                ))
+                continue
+            }
 
             let bundlePaths: [String]
             do {
@@ -259,13 +271,8 @@ public struct DirectoryBundleScanner: Sendable {
                     .filter { wanted.contains(($0 as NSString).pathExtension) }
                     .map { (directory as NSString).appendingPathComponent($0) }
             } catch {
-                let nsError = error as NSError
-                errors.append(ScanError(
-                    category: category,
-                    path: directory,
-                    message: error.localizedDescription,
-                    isPermissionDenied: nsError.code == NSFileReadNoPermissionError
-                        || nsError.code == Int(EACCES)
+                errors.append(ScanErrorFactory.make(
+                    error, category: category, path: directory
                 ))
                 continue
             }
@@ -289,12 +296,8 @@ public struct DirectoryBundleScanner: Sendable {
                         }
                         metadata = PlistParser().toMetadata(dict)
                     } catch {
-                        let failure = error as? SafeRead.Failure
-                        errors.append(ScanError(
-                            category: category,
-                            path: infoPlistPath,
-                            message: error.localizedDescription,
-                            isPermissionDenied: failure?.isPermissionDenied ?? false
+                        errors.append(ScanErrorFactory.make(
+                            error, category: category, path: infoPlistPath
                         ))
                     }
                 }

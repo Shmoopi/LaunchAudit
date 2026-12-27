@@ -78,6 +78,9 @@ public struct LaunchdPlistInfo: Sendable {
     public let queueDirectories: [String]
     public let environmentVariables: [String: String]
     public let workingDirectory: String?
+    /// Read by an interpreter that is given no script: `/bin/sh` with this set
+    /// runs the named file.
+    public let standardInPath: String?
     public let userName: String?
     public let groupName: String?
     public let rawDictionary: [String: PlistValue]
@@ -105,6 +108,7 @@ public struct LaunchdPlistInfo: Sendable {
         } else {
             self.startCalendarIntervals = []
         }
+        self.standardInPath = dict["StandardInPath"] as? String
         self.workingDirectory = dict["WorkingDirectory"] as? String
         self.userName = dict["UserName"] as? String
         self.groupName = dict["GroupName"] as? String
@@ -152,9 +156,12 @@ public struct LaunchdPlistInfo: Sendable {
     public var interpretedPayload: InterpreterPayload? {
         guard let executable = resolvedExecutable,
               Interpreters.isInterpreter(executable) else { return nil }
-        // `Program` plus `ProgramArguments` is legal; argv[0] may or may not
-        // repeat the program path, which `payload` normalizes.
-        return Interpreters.payload(interpreter: executable, arguments: programArguments)
+        // ProgramArguments[0] is argv[0] whether or not `Program` is present, and
+        // need not match the program path.
+        return Interpreters.payload(
+            interpreter: executable, arguments: programArguments,
+            convention: .includesProcessName
+        ) ?? standardInPath.map { .script($0) }
     }
 
     /// Determine the run context from plist configuration.

@@ -4,46 +4,60 @@ public struct BrowserExtensionScanner: PersistenceScanner {
     public let category = PersistenceCategory.browserExtensions
     public let requiresPrivilege = false
 
+    private let homes: [ScannedHome]
+
+    /// Chromium-family browsers, relative to `~/Library/Application Support`.
+    private static let chromiumBrowsers: [(name: String, directory: String)] = [
+        ("Chrome", "Google/Chrome"),
+        ("Edge", "Microsoft Edge"),
+        ("Brave", "BraveSoftware/Brave-Browser"),
+        ("Chromium", "Chromium"),
+        ("Arc", "Arc/User Data"),
+        ("Opera", "com.operasoftware.Opera"),
+        ("Vivaldi", "Vivaldi"),
+    ]
+
+    private static let safariDirectory = "Library/Safari"
+    private static let safariContainerStateDirectory =
+        "Library/Containers/com.apple.Safari/Data/Library/Safari/AppExtensions"
+    private static let firefoxProfiles = "Library/Application Support/Firefox/Profiles"
+
     public var scanPaths: [String] {
-        let home = PathUtilities.homeDirectory
-        return [
-            // Safari
-            "\(home)/Library/Safari/Extensions",
-            "\(home)/Library/Containers/com.apple.Safari/Data/Library/Safari/AppExtensions",
-            // Chrome
-            "\(home)/Library/Application Support/Google/Chrome",
-            // Edge
-            "\(home)/Library/Application Support/Microsoft Edge",
-            // Brave
-            "\(home)/Library/Application Support/BraveSoftware/Brave-Browser",
-            // Chromium
-            "\(home)/Library/Application Support/Chromium",
-            // Arc
-            "\(home)/Library/Application Support/Arc/User Data",
-            // Opera
-            "\(home)/Library/Application Support/com.operasoftware.Opera",
-            // Vivaldi
-            "\(home)/Library/Application Support/Vivaldi",
-            // Firefox
-            "\(home)/Library/Application Support/Firefox/Profiles",
-        ]
+        homes.flatMap { entry in
+            let suffixes = [
+                "\(Self.safariDirectory)/Extensions", "\(Self.safariDirectory)/AppExtensions",
+                Self.safariContainerStateDirectory, Self.firefoxProfiles,
+            ] + Self.chromiumBrowsers.map { "Library/Application Support/\($0.directory)" }
+            return suffixes.map { (entry.home as NSString).appendingPathComponent($0) }
+        }
     }
 
-    public init() {}
+    public init() { self.init(homes: PathUtilities.scannableHomeDirectories()) }
+
+    init(homes: [ScannedHome]) { self.homes = homes }
 
     public func scan() async throws -> ScanOutcome {
-        // Run Safari, Chromium, and Firefox scans concurrently.
-        //
-        // `async let` already creates a child task, so the previous
-        // `Task.detached { ... }.value` wrapper was redundant — and detached tasks
-        // do not inherit cancellation, so a cancelled scan kept walking the
-        // filesystem.
-        async let safari = scanSafari()
-        async let chromium = scanChromiumBrowsers()
-        async let firefox = scanFirefox()
-
         var outcome = ScanOutcome()
-        outcome.items = await safari + chromium + firefox
+
+        // Every account and browser is an independent directory tree, and manifest
+        // reads dominate on power-user machines, so fan out across all of them.
+        await withTaskGroup(of: ScanOutcome.self) { group in
+            for (user, home) in homes {
+                let support = (home as NSString)
+                    .appendingPathComponent("Library/Application Support")
+                group.addTask { self.scanSafari(home: home, owner: .user(user)) }
+                group.addTask { self.scanFirefox(home: home, owner: .user(user)) }
+                for (name, directory) in Self.chromiumBrowsers {
+                    let browser = ChromiumBrowser(
+                        name: name,
+                        basePath: (support as NSString).appendingPathComponent(directory)
+                    )
+                    group.addTask { self.scanChromium(browser, owner: .user(user)) }
+                }
+            }
+            for await partial in group { outcome.merge(partial) }
+        }
+
         outcome.merge(scanNativeMessagingHosts())
         outcome.merge(scanForcedExtensionPolicies())
         return outcome
@@ -63,15 +77,10 @@ public struct BrowserExtensionScanner: PersistenceScanner {
             ("Firefox", "/Library/Application Support/Mozilla/NativeMessagingHosts", .system),
             ("Edge", "/Library/Microsoft/Edge/NativeMessagingHosts", .system),
         ]
-        for (user, home) in PathUtilities.scannableHomeDirectories() {
-            let suffixes = [
-                ("Chrome", "Library/Application Support/Google/Chrome/NativeMessagingHosts"),
-                ("Chromium", "Library/Application Support/Chromium/NativeMessagingHosts"),
-                ("Edge", "Library/Application Support/Microsoft Edge/NativeMessagingHosts"),
-                ("Brave",
-                 "Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"),
-                ("Firefox", "Library/Application Support/Mozilla/NativeMessagingHosts"),
-            ]
+        for (user, home) in homes {
+            let suffixes = Self.chromiumBrowsers.map {
+                ($0.name, "Library/Application Support/\($0.directory)/NativeMessagingHosts")
+            } + [("Firefox", "Library/Application Support/Mozilla/NativeMessagingHosts")]
             for (browser, suffix) in suffixes {
                 directories.append((
                     browser,
@@ -86,15 +95,11 @@ public struct BrowserExtensionScanner: PersistenceScanner {
             outcome.errors += errors
 
             for file in files {
-                guard let data = try? SafeRead.data(atPath: file, maxBytes: 1024 * 1024),
-                      let json = try? JSONSerialization.jsonObject(with: data)
-                        as? [String: Any] else {
-                    outcome.errors.append(ScanError(
-                        category: category,
-                        path: file,
-                        message: "Could not parse native messaging manifest",
-                        isPermissionDenied: false
-                    ))
+                let json: [String: Any]
+                do {
+                    json = try Self.readJSON(file, maxBytes: 1024 * 1024)
+                } catch {
+                    outcome.errors.append(scanError(error, path: file))
                     continue
                 }
 
@@ -120,7 +125,10 @@ public struct BrowserExtensionScanner: PersistenceScanner {
                 var reasons = [
                     "\(browser) can launch this executable on request from a web extension",
                 ]
-                if let hostPath, !PathUtilities.exists(hostPath) {
+                // The bridge itself is normal; password managers and similar need it.
+                var level = RiskLevel.low
+                if let hostPath, PathStatus.of(hostPath) == .absent {
+                    level = .medium
                     reasons.append("Declared host binary is missing: \(hostPath)")
                 }
 
@@ -133,6 +141,7 @@ public struct BrowserExtensionScanner: PersistenceScanner {
                     isEnabled: true,
                     runContext: .onDemand,
                     owner: owner,
+                    riskLevel: level,
                     riskReasons: reasons,
                     timestamps: PathUtilities.timestamps(for: file),
                     rawMetadata: metadata
@@ -160,14 +169,12 @@ public struct BrowserExtensionScanner: PersistenceScanner {
         ]
 
         for (browser, path) in domains {
-            guard PathUtilities.exists(path) else { continue }
-            guard let dict = try? PlistParser().parse(at: path) else {
-                outcome.errors.append(ScanError(
-                    category: category,
-                    path: path,
-                    message: "Could not read managed browser preferences",
-                    isPermissionDenied: !PathUtilities.isRoot
-                ))
+            guard PathStatus.of(path) != .absent else { continue }
+            let dict: [String: Any]
+            do {
+                dict = try PlistParser().parse(at: path)
+            } catch {
+                outcome.errors.append(scanError(error, path: path))
                 continue
             }
             guard let forced = dict["ExtensionInstallForcelist"] as? [String],
@@ -203,73 +210,62 @@ public struct BrowserExtensionScanner: PersistenceScanner {
         return outcome
     }
 
+    // MARK: - Reading
+
+    private enum JSONError: Error, LocalizedError {
+        case notAnObject
+        var errorDescription: String? { "The file is not a JSON object" }
+    }
+
+    private static func readJSON(
+        _ path: String, maxBytes: Int = SafeRead.defaultMaxBytes
+    ) throws -> [String: Any] {
+        let data = try SafeRead.data(atPath: path, maxBytes: maxBytes)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw JSONError.notAnObject
+        }
+        return json
+    }
+
+    /// Subdirectories, with an unreadable parent reported rather than ignored.
+    private func subdirectories(of directory: String) -> ([String], [ScanError]) {
+        let (contents, errors) = entries(in: directory, includeDirectories: true)
+        return (contents.filter(PathUtilities.isDirectory), errors)
+    }
+
     // MARK: - Safari
 
-    private func scanSafari() -> [PersistenceItem] {
-        var items: [PersistenceItem] = []
-        let home = PathUtilities.homeDirectory
+    private func scanSafari(home: String, owner: ItemOwner) -> ScanOutcome {
+        var outcome = ScanOutcome()
+        let safari = (home as NSString).appendingPathComponent(Self.safariDirectory)
 
-        // Safari App Extensions (modern) — read from pluginkit
-        // Also check the legacy Extensions directory
-        let legacyDir = "\(home)/Library/Safari/Extensions"
-        if PathUtilities.exists(legacyDir) {
-            // Only actual extension archives — a stray file (historically
-            // Extensions.plist itself) is not an extension.
-            for ext in PathUtilities.listFiles(in: legacyDir)
-            where ["safariextz", "appex"].contains((ext as NSString).pathExtension) {
-                let filename = (ext as NSString).lastPathComponent
-                let name = (filename as NSString).deletingPathExtension
-                let timestamps = PathUtilities.timestamps(for: ext)
-
-                var meta: [String: PlistValue] = [
-                    "Browser": .string("Safari"),
-                    "Type": .string("Legacy Extension"),
-                ]
-
-                // Try to read Info.plist from .safariextz bundles
-                if filename.hasSuffix(".safariextension") || filename.hasSuffix(".safariextz") {
-                    let infoPlist = (ext as NSString).appendingPathComponent("Info.plist")
-                    if let data = try? Data(contentsOf: URL(fileURLWithPath: infoPlist)),
-                       let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-                        if let bid = plist["CFBundleIdentifier"] as? String {
-                            meta["BundleIdentifier"] = .string(bid)
-                        }
-                        if let desc = plist["CFBundleDisplayName"] as? String ?? plist["Description"] as? String {
-                            meta["Description"] = .string(desc)
-                        }
-                        if let version = plist["CFBundleShortVersionString"] as? String {
-                            meta["Version"] = .string(version)
-                        }
-                    }
-                }
-
-                items.append(PersistenceItem(
-                    category: category,
-                    name: "Safari: \(name)",
-                    label: meta["BundleIdentifier"]?.displayString,
-                    configPath: ext,
-                    isEnabled: true,
-                    runContext: .onDemand,
-                    owner: .user(PathUtilities.currentUser),
-                    timestamps: timestamps,
-                    rawMetadata: meta
-                ))
-            }
-        }
+        // macOS privacy protection guards the whole folder, so ask about the folder
+        // itself: that gives one clear error instead of one per file beneath it.
+        let (_, accessErrors) = entries(in: safari, includeDirectories: true)
+        outcome.errors += accessErrors
+        if accessErrors.isEmpty { scanLegacySafariExtensions(safari, owner: owner, into: &outcome) }
 
         // Safari Web Extensions (macOS 12+) — stored via App Extension mechanism
         // Read the Safari Extensions state plist if available
-        let extensionStatePaths = [
-            "\(home)/Library/Safari/AppExtensions/Extensions.plist",
-            "\(home)/Library/Containers/com.apple.Safari/Data/Library/Safari/AppExtensions/Extensions.plist",
+        var extensionStatePaths = [
+            (home as NSString).appendingPathComponent(
+                "\(Self.safariContainerStateDirectory)/Extensions.plist"),
         ]
+        if accessErrors.isEmpty {
+            extensionStatePaths.insert(
+                (safari as NSString).appendingPathComponent("AppExtensions/Extensions.plist"), at: 0
+            )
+        }
 
         var seenBundleIDs = Set<String>()
 
         for statePath in extensionStatePaths {
-            guard PathUtilities.exists(statePath),
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: statePath)),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            guard PathStatus.of(statePath) != .absent else { continue }
+            let plist: [String: Any]
+            do {
+                plist = try PlistParser().parse(at: statePath)
+            } catch {
+                outcome.errors.append(scanError(error, path: statePath))
                 continue
             }
 
@@ -296,14 +292,14 @@ public struct BrowserExtensionScanner: PersistenceScanner {
 
                 let timestamps = PathUtilities.timestamps(for: statePath)
 
-                items.append(PersistenceItem(
+                outcome.items.append(PersistenceItem(
                     category: category,
                     name: "Safari: \(name)",
                     label: bundleID,
                     configPath: statePath,
                     isEnabled: enabled,
                     runContext: .onDemand,
-                    owner: .user(PathUtilities.currentUser),
+                    owner: owner,
                     timestamps: ItemTimestamps(
                         created: addedDate ?? timestamps.created,
                         modified: timestamps.modified
@@ -313,7 +309,61 @@ public struct BrowserExtensionScanner: PersistenceScanner {
             }
         }
 
-        return items
+        return outcome
+    }
+
+    private func scanLegacySafariExtensions(
+        _ safari: String, owner: ItemOwner, into outcome: inout ScanOutcome
+    ) {
+        let (files, errors) = entries(
+            in: (safari as NSString).appendingPathComponent("Extensions"), includeDirectories: true
+        )
+        outcome.errors += errors
+
+        // Only actual extensions — a stray file (historically Extensions.plist
+        // itself) is not one. `.safariextz` is an archive; the others are bundles.
+        for ext in files {
+            let filename = (ext as NSString).lastPathComponent as NSString
+            guard ["safariextz", "safariextension", "appex"].contains(filename.pathExtension)
+            else { continue }
+
+            var meta: [String: PlistValue] = [
+                "Browser": .string("Safari"),
+                "Type": .string("Legacy Extension"),
+            ]
+            let infoPlist = ["Contents/Info.plist", "Info.plist"]
+                .map { (ext as NSString).appendingPathComponent($0) }
+                .first(where: PathUtilities.exists)
+            if let infoPlist {
+                do {
+                    let plist = try PlistParser().parse(at: infoPlist)
+                    if let bid = plist["CFBundleIdentifier"] as? String {
+                        meta["BundleIdentifier"] = .string(bid)
+                    }
+                    if let desc = plist["CFBundleDisplayName"] as? String
+                        ?? plist["Description"] as? String {
+                        meta["Description"] = .string(desc)
+                    }
+                    if let version = plist["CFBundleShortVersionString"] as? String {
+                        meta["Version"] = .string(version)
+                    }
+                } catch {
+                    outcome.errors.append(scanError(error, path: infoPlist))
+                }
+            }
+
+            outcome.items.append(PersistenceItem(
+                category: category,
+                name: "Safari: \(filename.deletingPathExtension)",
+                label: meta["BundleIdentifier"]?.displayString,
+                configPath: ext,
+                isEnabled: true,
+                runContext: .onDemand,
+                owner: owner,
+                timestamps: PathUtilities.timestamps(for: ext),
+                rawMetadata: meta
+            ))
+        }
     }
 
     // MARK: - Chromium-based Browsers
@@ -323,53 +373,37 @@ public struct BrowserExtensionScanner: PersistenceScanner {
         let basePath: String
     }
 
-    private func scanChromiumBrowsers() async -> [PersistenceItem] {
-        let home = PathUtilities.homeDirectory
-        let browsers: [ChromiumBrowser] = [
-            .init(name: "Chrome", basePath: "\(home)/Library/Application Support/Google/Chrome"),
-            .init(name: "Edge", basePath: "\(home)/Library/Application Support/Microsoft Edge"),
-            .init(name: "Brave", basePath: "\(home)/Library/Application Support/BraveSoftware/Brave-Browser"),
-            .init(name: "Chromium", basePath: "\(home)/Library/Application Support/Chromium"),
-            .init(name: "Arc", basePath: "\(home)/Library/Application Support/Arc/User Data"),
-            .init(name: "Opera", basePath: "\(home)/Library/Application Support/com.operasoftware.Opera"),
-            .init(name: "Vivaldi", basePath: "\(home)/Library/Application Support/Vivaldi"),
-        ]
-
-        // Each browser's directory tree is independent — fan out across them.
-        // Manifest reads dominate the time on power-user machines.
-        let installedBrowsers = browsers.filter { PathUtilities.exists($0.basePath) }
-        guard !installedBrowsers.isEmpty else { return [] }
-
-        // A task group rather than `DispatchQueue.concurrentPerform`, which blocks
-        // the calling cooperative thread for the duration.
-        return await withTaskGroup(of: [PersistenceItem].self) { group in
-            for browser in installedBrowsers {
-                group.addTask { self.scanOneChromiumBrowser(browser) }
-            }
-            var all: [PersistenceItem] = []
-            for await items in group { all += items }
-            return all
-        }
-    }
-
-    private func scanOneChromiumBrowser(_ browser: ChromiumBrowser) -> [PersistenceItem] {
-        var items: [PersistenceItem] = []
-        let profiles = discoverChromiumProfiles(basePath: browser.basePath)
+    private func scanChromium(_ browser: ChromiumBrowser, owner: ItemOwner) -> ScanOutcome {
+        var outcome = ScanOutcome()
+        let (profiles, profileErrors) = discoverChromiumProfiles(basePath: browser.basePath)
+        outcome.errors += profileErrors
 
         for (profileName, profilePath) in profiles {
             let extDir = (profilePath as NSString).appendingPathComponent("Extensions")
-            guard PathUtilities.exists(extDir) else { continue }
+            let (extensionDirs, listErrors) = subdirectories(of: extDir)
+            outcome.errors += listErrors
+            guard !extensionDirs.isEmpty else { continue }
 
             // Load Preferences once per profile for enabled/disabled state.
-            let disabledExtIDs = chromiumDisabledExtensions(profilePath: profilePath)
-            let extensionDirs = PathUtilities.listDirectories(in: extDir)
+            var disabledExtIDs = Set<String>()
+            do {
+                disabledExtIDs = try chromiumDisabledExtensions(profilePath: profilePath)
+            } catch {
+                // Extensions are still listed, but shown enabled whatever their state.
+                outcome.errors.append(scanError(error, path: profilePath + "/Preferences"))
+            }
 
             for extPath in extensionDirs {
                 let extID = (extPath as NSString).lastPathComponent
                 if extID == "Temp" { continue }
 
                 let timestamps = PathUtilities.timestamps(for: extPath)
-                let manifest = readChromiumManifest(extensionPath: extPath)
+                var manifest = ChromiumManifest()
+                do {
+                    manifest = try readChromiumManifest(extensionPath: extPath)
+                } catch {
+                    outcome.errors.append(scanError(error, path: extPath))
+                }
 
                 let name = manifest.name ?? extID
                 let isEnabled = !disabledExtIDs.contains(extID)
@@ -404,55 +438,47 @@ public struct BrowserExtensionScanner: PersistenceScanner {
                 }
 
                 let profileSuffix = profiles.count > 1 ? " [\(profileName)]" : ""
-                let displayName = resolveChromiumName(name)
 
-                items.append(PersistenceItem(
+                outcome.items.append(PersistenceItem(
                     category: category,
-                    name: "\(browser.name): \(displayName)\(profileSuffix)",
+                    name: "\(browser.name): \(name)\(profileSuffix)",
                     label: extID,
                     configPath: extPath,
                     isEnabled: isEnabled,
                     runContext: .onDemand,
-                    owner: .user(PathUtilities.currentUser),
+                    owner: owner,
                     timestamps: timestamps,
                     rawMetadata: meta
                 ))
             }
         }
 
-        return items
+        return outcome
     }
 
     /// Discover Chromium profile directories (Default, Profile 1, etc.)
-    private func discoverChromiumProfiles(basePath: String) -> [(String, String)] {
-        var profiles: [(String, String)] = []
-
-        // Always check Default
-        let defaultPath = (basePath as NSString).appendingPathComponent("Default")
-        if PathUtilities.exists(defaultPath) {
-            profiles.append(("Default", defaultPath))
+    private func discoverChromiumProfiles(
+        basePath: String
+    ) -> (profiles: [(String, String)], errors: [ScanError]) {
+        let (directories, errors) = subdirectories(of: basePath)
+        var profiles = directories
+            .map { (($0 as NSString).lastPathComponent, $0) }
+            .filter { $0.0 == "Default" || $0.0.hasPrefix("Profile ") }
+            .sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
+        // Opera keeps its default profile in the base directory itself.
+        if directories.contains(where: { ($0 as NSString).lastPathComponent == "Extensions" }) {
+            profiles.insert(("Default", basePath), at: 0)
         }
-
-        // Check numbered profiles
-        let fm = FileManager.default
-        if let contents = try? fm.contentsOfDirectory(atPath: basePath) {
-            for item in contents where item.hasPrefix("Profile ") {
-                let profilePath = (basePath as NSString).appendingPathComponent(item)
-                if PathUtilities.isDirectory(profilePath) {
-                    profiles.append((item, profilePath))
-                }
-            }
-        }
-
-        return profiles
+        return (profiles, errors)
     }
 
     /// Read disabled extension IDs from Chromium Preferences JSON.
-    private func chromiumDisabledExtensions(profilePath: String) -> Set<String> {
+    private func chromiumDisabledExtensions(profilePath: String) throws -> Set<String> {
         let prefsPath = (profilePath as NSString).appendingPathComponent("Preferences")
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: prefsPath)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let extensions = json["extensions"] as? [String: Any],
+        guard PathStatus.of(prefsPath) != .absent else { return [] }
+        // Preferences on a well-used profile runs to tens of megabytes.
+        let json = try Self.readJSON(prefsPath, maxBytes: 64 * 1024 * 1024)
+        guard let extensions = json["extensions"] as? [String: Any],
               let settings = extensions["settings"] as? [String: Any] else {
             return []
         }
@@ -482,7 +508,7 @@ public struct BrowserExtensionScanner: PersistenceScanner {
     }
 
     /// Read and parse manifest.json from a Chromium extension directory.
-    private func readChromiumManifest(extensionPath: String) -> ChromiumManifest {
+    private func readChromiumManifest(extensionPath: String) throws -> ChromiumManifest {
         var manifest = ChromiumManifest()
 
         // Extensions have version subdirectories; pick the latest in a single
@@ -493,14 +519,18 @@ public struct BrowserExtensionScanner: PersistenceScanner {
         }) else { return manifest }
 
         let manifestPath = (latestVersion as NSString).appendingPathComponent("manifest.json")
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return manifest
-        }
+        let json = try Self.readJSON(manifestPath)
 
-        manifest.name = json["name"] as? String
+        let messages = Self.localizedMessages(
+            extensionVersionPath: latestVersion, defaultLocale: json["default_locale"] as? String
+        )
+        manifest.name = (json["name"] as? String).map {
+            Self.resolveChromiumText($0, messages: messages)
+        }
         manifest.version = json["version"] as? String
-        manifest.description = json["description"] as? String
+        manifest.description = (json["description"] as? String).map {
+            Self.resolveChromiumText($0, messages: messages)
+        }
         manifest.manifestVersion = json["manifest_version"] as? Int
 
         // Permissions (Manifest V2 and V3)
@@ -535,46 +565,71 @@ public struct BrowserExtensionScanner: PersistenceScanner {
         return manifest
     }
 
-    /// Resolve __MSG_...__ localized names to a readable string.
-    private func resolveChromiumName(_ name: String) -> String {
-        // Chrome uses __MSG_extName__ placeholders; strip the wrapper as a fallback
-        if name.hasPrefix("__MSG_") && name.hasSuffix("__") {
-            let key = String(name.dropFirst(6).dropLast(2))
-            // Return the key in title case as a best-effort fallback
-            return key.replacingOccurrences(of: "_", with: " ").localizedCapitalized
+    /// The `_locales/<default_locale>/messages.json` strings, keyed in lowercase
+    /// because message names are case-insensitive. Empty when there are none.
+    private static func localizedMessages(
+        extensionVersionPath: String, defaultLocale: String?
+    ) -> [String: String] {
+        // The locale comes from the manifest, so keep it from walking out of the
+        // extension folder.
+        guard let defaultLocale, !defaultLocale.isEmpty,
+              defaultLocale.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+        else { return [:] }
+        let path = (extensionVersionPath as NSString)
+            .appendingPathComponent("_locales/\(defaultLocale)/messages.json")
+        // Only the display name depends on this, so a missing file is not a gap.
+        guard let json = try? readJSON(path) else { return [:] }
+
+        var messages: [String: String] = [:]
+        for (key, value) in json {
+            if let message = (value as? [String: Any])?["message"] as? String {
+                messages[key.lowercased()] = message
+            }
         }
-        return name
+        return messages
+    }
+
+    /// Resolve a `__MSG_key__` placeholder, falling back to a tidied key.
+    static func resolveChromiumText(_ text: String, messages: [String: String]) -> String {
+        guard text.hasPrefix("__MSG_"), text.hasSuffix("__"), text.count > 8 else { return text }
+        let key = String(text.dropFirst(6).dropLast(2))
+        if let message = messages[key.lowercased()], !message.isEmpty { return message }
+        return key.replacingOccurrences(of: "_", with: " ").localizedCapitalized
     }
 
     // MARK: - Firefox
 
-    private func scanFirefox() -> [PersistenceItem] {
-        var items: [PersistenceItem] = []
-        let profilesDir = "\(PathUtilities.homeDirectory)/Library/Application Support/Firefox/Profiles"
-        guard PathUtilities.exists(profilesDir) else { return items }
-
-        let profiles = PathUtilities.listDirectories(in: profilesDir)
+    private func scanFirefox(home: String, owner: ItemOwner) -> ScanOutcome {
+        var outcome = ScanOutcome()
+        let profilesDir = (home as NSString).appendingPathComponent(Self.firefoxProfiles)
+        let (profiles, profileErrors) = subdirectories(of: profilesDir)
+        outcome.errors += profileErrors
 
         for profilePath in profiles {
             let profileName = (profilePath as NSString).lastPathComponent
 
             // Primary source: extensions.json (contains full metadata for all extensions)
             let extensionsJSON = (profilePath as NSString).appendingPathComponent("extensions.json")
-            if PathUtilities.exists(extensionsJSON) {
-                items.append(contentsOf: parseFirefoxExtensionsJSON(
-                    path: extensionsJSON,
-                    profileName: profileName,
-                    profilePath: profilePath,
-                    multipleProfiles: profiles.count > 1
-                ))
-                continue
+            if PathStatus.of(extensionsJSON) != .absent {
+                do {
+                    outcome.items += try parseFirefoxExtensionsJSON(
+                        path: extensionsJSON,
+                        profileName: profileName,
+                        profilePath: profilePath,
+                        multipleProfiles: profiles.count > 1,
+                        owner: owner
+                    )
+                    continue
+                } catch {
+                    // Report it, then still list what is in the extensions folder.
+                    outcome.errors.append(scanError(error, path: extensionsJSON))
+                }
             }
 
             // Fallback: scan the extensions directory for .xpi files
             let extensionsDir = (profilePath as NSString).appendingPathComponent("extensions")
-            guard PathUtilities.exists(extensionsDir) else { continue }
-
-            let exts = PathUtilities.listFiles(in: extensionsDir)
+            let (exts, listErrors) = entries(in: extensionsDir)
+            outcome.errors += listErrors
             for ext in exts {
                 let filename = (ext as NSString).lastPathComponent
                 let name = (filename as NSString).deletingPathExtension
@@ -589,21 +644,21 @@ public struct BrowserExtensionScanner: PersistenceScanner {
 
                 let profileSuffix = profiles.count > 1 ? " [\(profileName)]" : ""
 
-                items.append(PersistenceItem(
+                outcome.items.append(PersistenceItem(
                     category: category,
                     name: "Firefox: \(name)\(profileSuffix)",
                     label: name,
                     configPath: ext,
                     isEnabled: true,
                     runContext: .onDemand,
-                    owner: .user(PathUtilities.currentUser),
+                    owner: owner,
                     timestamps: timestamps,
                     rawMetadata: meta
                 ))
             }
         }
 
-        return items
+        return outcome
     }
 
     /// Parse Firefox's extensions.json for full extension metadata.
@@ -611,12 +666,12 @@ public struct BrowserExtensionScanner: PersistenceScanner {
         path: String,
         profileName: String,
         profilePath: String,
-        multipleProfiles: Bool
-    ) -> [PersistenceItem] {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let addons = json["addons"] as? [[String: Any]] else {
-            return []
+        multipleProfiles: Bool,
+        owner: ItemOwner
+    ) throws -> [PersistenceItem] {
+        let json = try Self.readJSON(path, maxBytes: 64 * 1024 * 1024)
+        guard let addons = json["addons"] as? [[String: Any]] else {
+            throw JSONError.notAnObject
         }
 
         var items: [PersistenceItem] = []
@@ -705,7 +760,7 @@ public struct BrowserExtensionScanner: PersistenceScanner {
                 configPath: extFile,
                 isEnabled: isActive && !isUserDisabled,
                 runContext: .onDemand,
-                owner: .user(PathUtilities.currentUser),
+                owner: owner,
                 timestamps: ItemTimestamps(
                     created: installDate,
                     modified: updateDate

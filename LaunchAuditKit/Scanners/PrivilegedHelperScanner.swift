@@ -67,13 +67,7 @@ public struct PrivilegedHelperScanner: PersistenceScanner {
             guard PathUtilities.exists(container) else { continue }
 
             for app in PathUtilities.listBundles(in: container, withExtension: "app") {
-                let owner: ItemOwner = {
-                    for (user, home) in PathUtilities.scannableHomeDirectories()
-                    where app.hasPrefix(home) {
-                        return .user(user)
-                    }
-                    return .system
-                }()
+                let owner = PathUtilities.scannableHomeDirectories().owner(ofPath: app)
 
                 for (suffix, context) in [
                     ("Contents/Library/LaunchDaemons", RunContext.boot),
@@ -86,7 +80,11 @@ public struct PrivilegedHelperScanner: PersistenceScanner {
                     outcome.errors += errors
 
                     for plistPath in plists {
-                        guard let info = try? parser.parseLaunchdPlist(at: plistPath) else {
+                        let info: LaunchdPlistInfo
+                        do {
+                            info = try parser.parseLaunchdPlist(at: plistPath)
+                        } catch {
+                            outcome.errors.append(scanError(error, path: plistPath))
                             continue
                         }
                         let label = info.label
@@ -101,6 +99,17 @@ public struct PrivilegedHelperScanner: PersistenceScanner {
                             executable = (app as NSString).appendingPathComponent(candidate)
                         }
 
+                        // Daemons run in the system domain whoever owns the app; an
+                        // agent runs for the app's owner, or for everyone.
+                        let isDaemon = context == .boot
+                        let enabled = LaunchdStateResolver.shared.isEnabled(
+                            label: label,
+                            plistDisabledKey: info.disabled,
+                            domain: isDaemon
+                                ? .system
+                                : LaunchdDomain(category: .launchAgents, owner: owner)
+                        )
+
                         var metadata = info.rawDictionary
                         metadata["Mechanism"] = .string("SMAppService")
                         metadata["OwningApplication"] = .string(app)
@@ -112,7 +121,7 @@ public struct PrivilegedHelperScanner: PersistenceScanner {
                             configPath: plistPath,
                             executablePath: executable,
                             arguments: info.programArguments,
-                            isEnabled: !info.disabled,
+                            isEnabled: enabled.isEnabled,
                             runContext: info.runContext(loadContext: context),
                             owner: owner,
                             source: PathUtilities.isAppleOwnedPath(app) ? .apple : .unknown,
@@ -123,7 +132,17 @@ public struct PrivilegedHelperScanner: PersistenceScanner {
                             "Registered by \((app as NSString).lastPathComponent) via "
                                 + "SMAppService, so it does not appear in /Library/LaunchDaemons"
                         )
-                        if let executable, !PathUtilities.exists(executable) {
+                        if let note = enabled.note {
+                            if enabled.isEnabled {
+                                item.riskReasons.append(note)
+                            } else {
+                                item.riskMitigations.append(note)
+                            }
+                        }
+                        // Context, not a finding: this is Apple's recommended mechanism.
+                        item.riskLevel = .low
+                        if let executable, PathStatus.of(executable) == .absent {
+                            item.riskLevel = .medium
                             item.riskReasons.append(
                                 "Declared helper binary is missing: \(executable)"
                             )

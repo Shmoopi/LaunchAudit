@@ -4,75 +4,92 @@ public struct ReopenAtLoginScanner: PersistenceScanner {
     public let category = PersistenceCategory.reopenAtLogin
     public let requiresPrivilege = false
 
+    private let homes: [ScannedHome]
+
     public var scanPaths: [String] {
-        [PathUtilities.expandTilde("~/Library/Preferences/ByHost")]
+        homes.flatMap { [Self.byHostDirectory($0.home), Self.savedStateDirectory($0.home)] }
     }
 
-    public init() {}
+    public init() { self.init(homes: PathUtilities.scannableHomeDirectories()) }
+
+    init(homes: [ScannedHome]) { self.homes = homes }
+
+    private static func byHostDirectory(_ home: String) -> String {
+        (home as NSString).appendingPathComponent("Library/Preferences/ByHost")
+    }
+
+    private static func savedStateDirectory(_ home: String) -> String {
+        (home as NSString).appendingPathComponent("Library/Saved Application State")
+    }
 
     public func scan() async throws -> ScanOutcome {
-        var items: [PersistenceItem] = []
-
-        // Check TALAppsToRelaunchAtLogin in loginwindow plist
-        let byHostDir = PathUtilities.expandTilde("~/Library/Preferences/ByHost")
-        let plists = PathUtilities.listFiles(in: byHostDir, withExtension: "plist")
-
-        for plistPath in plists {
-            let filename = (plistPath as NSString).lastPathComponent
-            guard filename.hasPrefix("com.apple.loginwindow") else { continue }
-
-            guard let dict = try? PlistParser().parse(at: plistPath) else { continue }
-
-            if let talApps = dict["TALAppsToRelaunchAtLogin"] as? [[String: Any]] {
-                for app in talApps {
-                    let name = app["BundleID"] as? String
-                        ?? app["Path"] as? String
-                        ?? "Unknown"
-                    let path = app["Path"] as? String
-                    let bundleID = app["BundleID"] as? String
-
-                    items.append(PersistenceItem(
-                        category: category,
-                        name: (name as NSString).lastPathComponent,
-                        label: bundleID,
-                        configPath: plistPath,
-                        executablePath: path,
-                        isEnabled: true,
-                        runContext: .login,
-                        owner: .user(PathUtilities.currentUser),
-                        rawMetadata: PlistParser().toMetadata(app)
-                    ))
-                }
-            }
+        var outcome = ScanOutcome()
+        for (user, home) in homes {
+            scanRelaunchList(user: user, home: home, into: &outcome)
+            scanSavedState(user: user, home: home, into: &outcome)
         }
+        return outcome
+    }
 
-        // Check Saved Application State directories
-        let savedStateDir = PathUtilities.expandTilde("~/Library/Saved Application State")
-        if PathUtilities.exists(savedStateDir) {
-            let stateDirs = PathUtilities.listDirectories(in: savedStateDir)
-            for stateDir in stateDirs {
-                // `deletingPathExtension` strips only the trailing extension;
-                // `replacingOccurrences` removed every occurrence, corrupting a
-                // bundle ID that happened to contain the substring.
-                let bundleID = ((stateDir as NSString).lastPathComponent as NSString)
-                    .deletingPathExtension
-                let timestamps = PathUtilities.timestamps(for: stateDir)
+    /// `TALAppsToRelaunchAtLogin` in the per-host loginwindow preferences.
+    private func scanRelaunchList(user: String, home: String, into outcome: inout ScanOutcome) {
+        let (plists, errors) = entries(in: Self.byHostDirectory(home), withExtension: "plist")
+        outcome.errors += errors
 
-                items.append(PersistenceItem(
+        for plistPath in plists
+        where (plistPath as NSString).lastPathComponent.hasPrefix("com.apple.loginwindow") {
+            let dict: [String: Any]
+            do {
+                dict = try PlistParser().parse(at: plistPath)
+            } catch {
+                outcome.errors.append(scanError(error, path: plistPath))
+                continue
+            }
+
+            for app in dict["TALAppsToRelaunchAtLogin"] as? [[String: Any]] ?? [] {
+                let path = app["Path"] as? String
+                let bundleID = app["BundleID"] as? String
+
+                outcome.items.append(PersistenceItem(
                     category: category,
-                    name: bundleID,
+                    name: ((bundleID ?? path ?? "Unknown") as NSString).lastPathComponent,
                     label: bundleID,
-                    configPath: stateDir,
+                    configPath: plistPath,
+                    executablePath: path,
                     isEnabled: true,
                     runContext: .login,
-                    owner: .user(PathUtilities.currentUser),
-                    riskLevel: .informational,
-                    timestamps: timestamps,
-                    rawMetadata: ["Type": .string("Saved Application State")]
+                    owner: .user(user),
+                    rawMetadata: PlistParser().toMetadata(app)
                 ))
             }
         }
+    }
 
-        return ScanOutcome(items: items)
+    private func scanSavedState(user: String, home: String, into outcome: inout ScanOutcome) {
+        let (states, errors) = entries(
+            in: Self.savedStateDirectory(home), includeDirectories: true
+        )
+        outcome.errors += errors
+
+        for stateDir in states where PathUtilities.isDirectory(stateDir) {
+            // `deletingPathExtension` strips only the trailing extension;
+            // `replacingOccurrences` removed every occurrence, corrupting a
+            // bundle ID that happened to contain the substring.
+            let bundleID = ((stateDir as NSString).lastPathComponent as NSString)
+                .deletingPathExtension
+
+            outcome.items.append(PersistenceItem(
+                category: category,
+                name: bundleID,
+                label: bundleID,
+                configPath: stateDir,
+                isEnabled: true,
+                runContext: .login,
+                owner: .user(user),
+                riskLevel: .informational,
+                timestamps: PathUtilities.timestamps(for: stateDir),
+                rawMetadata: ["Type": .string("Saved Application State")]
+            ))
+        }
     }
 }

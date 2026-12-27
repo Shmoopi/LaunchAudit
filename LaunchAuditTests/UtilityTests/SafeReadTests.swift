@@ -151,4 +151,46 @@ final class SafeReadTests: XCTestCase {
         try Data(repeating: 0x42, count: 17).write(to: URL(fileURLWithPath: file))
         XCTAssertEqual(SafeRead.size(atPath: file), 17)
     }
+
+    // MARK: - Privileged reads
+
+    /// Only the last component was checked, so `~/Library/LaunchAgents` pointing at a
+    /// root-only directory was followed under `sudo`.
+    func testPrivilegedReadRefusesASymlinkedParent() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: path("secret"), withIntermediateDirectories: true)
+        try Data("s".utf8).write(to: URL(fileURLWithPath: path("secret/file")))
+        try fm.createSymbolicLink(atPath: path("agents"), withDestinationPath: path("secret"))
+        try fm.createSymbolicLink(atPath: path("leaf"), withDestinationPath: path("secret/file"))
+
+        for name in ["agents/file", "leaf"] {
+            XCTAssertThrowsError(try SafeRead.data(atPath: path(name), isPrivileged: true)) { error in
+                guard case SafeRead.Failure.unsafeSymlink = error else {
+                    return XCTFail("expected unsafeSymlink, got \(error)")
+                }
+            }
+            XCTAssertEqual(try SafeRead.data(atPath: path(name), isPrivileged: false), Data("s".utf8))
+        }
+        // The real file, by a path with no links of its own, still reads.
+        XCTAssertEqual(
+            try SafeRead.data(atPath: path("secret/file"), isPrivileged: true), Data("s".utf8))
+    }
+
+    /// Dotfile managers link within the home directory.
+    func testPrivilegedReadFollowsLinksInsideTheSameHome() throws {
+        let home = NSHomeDirectory()
+        try XCTSkipUnless(home.hasPrefix("/Users/"), "needs an ordinary home directory")
+        let directory = home + "/Library/Caches/SafeReadTests-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        try Data("ok".utf8).write(to: URL(fileURLWithPath: directory + "/real"))
+        try FileManager.default.createSymbolicLink(
+            atPath: directory + "/inside", withDestinationPath: "real")
+        try FileManager.default.createSymbolicLink(
+            atPath: directory + "/outside", withDestinationPath: "/etc/hosts")
+
+        XCTAssertEqual(
+            try SafeRead.data(atPath: directory + "/inside", isPrivileged: true), Data("ok".utf8))
+        XCTAssertThrowsError(try SafeRead.data(atPath: directory + "/outside", isPrivileged: true))
+    }
 }

@@ -1,96 +1,38 @@
 import SwiftUI
 import Charts
 
-/// Everything the dashboard draws, computed in one pass when the results or the
-/// filters change. The dashboard used to derive each number on every render with
-/// its own `items.filter`, roughly fifteen full passes over the inventory, and
-/// re-rendered on every mouse movement over a card, chip or row.
-struct DashboardStats {
-    private(set) var total = 0
-    private(set) var unsigned = 0
-    private(set) var thirdParty = 0
-    private(set) var riskCounts: [RiskLevel: Int] = [:]
-    /// The ten categories with the most items, largest first.
-    private(set) var topCategories: [(category: PersistenceCategory, count: Int)] = []
-    /// High and critical items, worst first, capped at twenty.
-    private(set) var attentionItems: [PersistenceItem] = []
-
-    init() {}
-
-    init(items: [PersistenceItem]) {
-        total = items.count
-        var categoryCounts: [PersistenceCategory: Int] = [:]
-        var attention: [PersistenceItem] = []
-        for item in items {
-            riskCounts[item.riskLevel, default: 0] += 1
-            categoryCounts[item.category, default: 0] += 1
-            if item.signingInfo?.isSigned != true { unsigned += 1 }
-            if !item.source.isApple { thirdParty += 1 }
-            if item.riskLevel >= .high { attention.append(item) }
-        }
-        topCategories = categoryCounts
-            .map { (category: $0.key, count: $0.value) }
-            .sorted { lhs, rhs in
-                if lhs.count != rhs.count { return lhs.count > rhs.count }
-                return lhs.category.displayName < rhs.category.displayName
-            }
-            .prefix(10)
-            .map { $0 }
-        attentionItems = attention
-            .sorted { $0.riskLevel != $1.riskLevel ? $0.riskLevel > $1.riskLevel : $0.name < $1.name }
-            .prefix(20)
-            .map { $0 }
-    }
-
-    func count(_ level: RiskLevel) -> Int { riskCounts[level] ?? 0 }
-
-    /// (level, count) pairs for the risk donut, without zero-count levels.
-    var riskSlices: [(level: RiskLevel, count: Int)] {
-        RiskLevel.allCases.compactMap { level in
-            let count = count(level)
-            return count > 0 ? (level, count) : nil
-        }
-    }
-}
-
 struct DashboardView: View {
-    @EnvironmentObject var viewModel: ScanViewModel
-    @Binding var selection: SidebarSelection?
-    @Binding var selectedItem: PersistenceItem?
-
-    @State private var popoverItem: PersistenceItem?
+    @Environment(ScanViewModel.self) private var viewModel
 
     private var stats: DashboardStats { viewModel.dashboardStats }
 
     var body: some View {
-        if viewModel.lastResult == nil {
-            if viewModel.isScanning {
-                // The progress strip above says how far along the scan is. A
-                // dashboard of zeros here read as "your Mac has nothing on it".
-                ContentUnavailableView(
-                    "Scanning…",
-                    systemImage: "magnifyingglass",
-                    description: Text("Results will appear here when the scan finishes.")
-                )
-            } else {
-                // Before the first scan there is nothing to summarize.
-                ContentUnavailableView {
-                    Label("No Scan Yet", systemImage: "shield.lefthalf.filled")
-                } description: {
-                    Text("LaunchAudit inspects every place macOS can be told to run "
-                         + "something automatically — at boot, at login, on a schedule, "
-                         + "or in response to an event.")
-                } actions: {
-                    Button("Run a Scan") { viewModel.startScanTask() }
-                        .buttonStyle(.borderedProminent)
-                }
-            }
+        if let result = viewModel.lastResult {
+            dashboardContent(result)
+        } else if viewModel.isScanning {
+            // The progress strip above says how far along the scan is. A
+            // dashboard of zeros here read as "your Mac has nothing on it".
+            ContentUnavailableView(
+                viewModel.isCancelling ? "Stopping…" : "Scanning…",
+                systemImage: "magnifyingglass",
+                description: Text("Results will appear here when the scan finishes.")
+            )
         } else {
-            dashboardContent
+            // Before the first scan there is nothing to summarize.
+            ContentUnavailableView {
+                Label("No Scan Yet", systemImage: "shield.lefthalf.filled")
+            } description: {
+                Text("LaunchAudit inspects every place macOS can be told to run "
+                     + "something automatically — at boot, at login, on a schedule, "
+                     + "or in response to an event.")
+            } actions: {
+                Button("Run a Scan") { viewModel.startScan() }
+                    .buttonStyle(.borderedProminent)
+            }
         }
     }
 
-    private var dashboardContent: some View {
+    private func dashboardContent(_ result: ScanResult) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 // Privilege banner — shown inside the scroll content rather
@@ -103,71 +45,102 @@ struct DashboardView: View {
                     PrivilegeBanner()
                 }
 
-                // Header
-                if let result = viewModel.lastResult {
-                    HStack {
-                        Text("Audit Summary")
-                            .font(.title2.bold())
-                        if viewModel.hideAppleSigned {
-                            Text("(System items hidden)")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text("Last scan: \(result.scanDate.formatted())")
-                            .foregroundStyle(.secondary)
-                        Text("(\(String(format: "%.1fs", result.scanDuration)))")
-                            .foregroundStyle(.tertiary)
-                    }
-                }
+                header(result)
 
-                // Summary Cards
                 summaryCards
 
-                HStack(alignment: .top, spacing: 20) {
-                    RiskDistributionView(stats: stats, onSelect: filterByRisk)
-                    CategoryBreakdownView(data: stats.topCategories, onSelect: navigateToCategory)
+                // Side by side when there is room. The column can be as narrow as
+                // 240pt with the inspector open.
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 20) { charts }
+                    VStack(alignment: .leading, spacing: 20) { charts }
                 }
 
                 attentionNeededSection
 
-                scanCoverageSection
+                coverageSection(result)
             }
+            .groupBoxStyle(CardGroupBoxStyle())
             .padding()
         }
         .background(.background)
     }
 
+    private func header(_ result: ScanResult) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Audit Summary")
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            Text("Last scan: \(result.scanDate.formatted(date: .abbreviated, time: .shortened)), "
+                 + "in \(String(format: "%.1f", result.scanDuration)) seconds")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var charts: some View {
+        RiskDistributionView(stats: stats) { viewModel.showItems(risk: .exactly($0)) }
+            .frame(minWidth: 0, idealWidth: 320, maxWidth: .infinity)
+        CategoryBreakdownView(data: stats.topCategories) {
+            viewModel.sidebarSelection = .category($0)
+        }
+        .frame(minWidth: 0, idealWidth: 360, maxWidth: .infinity)
+    }
+
     // MARK: - Summary Cards
 
+    /// Each card opens a list with exactly as many rows as the number on it.
     private var summaryCards: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 5), spacing: 12) {
-            InteractiveSummaryCard(
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 12)], spacing: 12) {
+            SummaryCard(
                 title: "Total Items", value: stats.total,
-                icon: "list.bullet", color: .blue,
-                help: "View all items", action: navigateClearing
-            )
-            InteractiveSummaryCard(
-                title: "Critical", value: stats.count(.critical),
-                icon: "exclamationmark.triangle.fill", color: .red,
-                help: "Filter to critical risk items", action: { filterByRisk(.critical) }
-            )
-            InteractiveSummaryCard(
-                title: "High", value: stats.count(.high),
-                icon: "exclamationmark.circle.fill", color: .orange,
-                help: "Filter to high risk items", action: { filterByRisk(.high) }
-            )
-            InteractiveSummaryCard(
+                icon: "list.bullet", color: .accentColor,
+                help: "Show all items"
+            ) { viewModel.showItems() }
+
+            riskCard(.critical)
+            riskCard(.high)
+
+            // Rare, and serious enough not to be folded into "unsigned".
+            if stats.failedSignature > 0 {
+                SummaryCard(
+                    title: "Bad Signature", value: stats.failedSignature,
+                    icon: SigningState.revoked.sfSymbol, color: SigningState.revoked.tint,
+                    help: "Show items modified after signing, revoked, or signed by "
+                        + "someone unproven"
+                ) { viewModel.showItems(signing: .failed) }
+            }
+            SummaryCard(
                 title: "Unsigned", value: stats.unsigned,
-                icon: "signature", color: .purple,
-                help: "Filter to unsigned items", action: filterUnsigned
-            )
-            InteractiveSummaryCard(
+                icon: SigningState.unsigned.sfSymbol, color: SigningState.unsigned.tint,
+                help: "Show items with no code signature"
+            ) { viewModel.showItems(signing: .unsigned) }
+            SummaryCard(
+                title: "Not Verified", value: stats.notVerified,
+                icon: SigningState.unverified.sfSymbol, color: SigningState.unverified.tint,
+                help: "Show items whose signature could not be checked, which is not the "
+                    + "same as unsigned"
+            ) { viewModel.showItems(signing: .notVerified) }
+            SummaryCard(
                 title: "Third-Party", value: stats.thirdParty,
-                icon: "person.2", color: .teal,
-                help: "Filter to third-party items", action: filterThirdParty
-            )
+                icon: "person.2", color: .secondary,
+                help: "Show items from an identified developer other than Apple"
+            ) { viewModel.showItems(developer: .thirdParty) }
+            SummaryCard(
+                title: "Unknown Developer", value: stats.unknownDeveloper,
+                icon: "person.crop.circle.badge.questionmark", color: .secondary,
+                help: "Show items whose developer could not be identified"
+            ) { viewModel.showItems(developer: .unknown) }
         }
+    }
+
+    private func riskCard(_ level: RiskLevel) -> some View {
+        SummaryCard(
+            title: level.displayName, value: stats.count(level),
+            icon: level.sfSymbol, color: level.glyphColor,
+            help: "Show \(level.displayName.lowercased()) risk items"
+        ) { viewModel.showItems(risk: .exactly(level)) }
     }
 
     // MARK: - Attention Needed
@@ -177,70 +150,58 @@ struct DashboardView: View {
         if !stats.attentionItems.isEmpty {
             GroupBox("Attention Needed") {
                 LazyVStack(spacing: 0) {
-                    ForEach(stats.attentionItems) { item in
-                        AttentionRow(
-                            item: item,
-                            onOpen: { navigateToItem(item) },
-                            onShowDetails: { popoverItem = item },
-                            onGoToCategory: { navigateToCategory(item.category) }
-                        )
-                    }
+                    ForEach(stats.attentionItems) { AttentionRow(item: $0) }
                 }
             }
-            .itemDetailOverlay(item: $popoverItem)
         }
     }
 
-    // MARK: - Scan Warnings
+    // MARK: - Coverage
 
-    /// Scan coverage.
+    /// Which results are incomplete.
     ///
-    /// This is the panel that tells the user which results are incomplete. It never
-    /// appeared before, because no scanner ever reported an error — so "0 items"
-    /// was indistinguishable from "could not look".
+    /// Based on what could not be read, not on whether this process is root: it
+    /// never is in the app, so the panel used to claim that privileged categories
+    /// were skipped even when the helper had read every one.
     @ViewBuilder
-    private var scanCoverageSection: some View {
-        if let result = viewModel.lastResult, result.hasCoverageGaps {
+    private func coverageSection(_ result: ScanResult) -> some View {
+        let blocked = result.categoriesBlockedByPermissions
+        if !blocked.isEmpty || !result.errors.isEmpty || !result.hadAuthoritativeLaunchdState {
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label {
-                        Text("Scan Coverage")
-                            .font(.headline)
-                    } icon: {
-                        Image(systemName: "exclamationmark.shield")
-                    }
-
-                    if !result.ranAsRoot {
+                    if !blocked.isEmpty {
                         coverageRow(
                             symbol: "lock.fill",
-                            title: "Not run with administrator privileges",
-                            detail: "Categories that need root were skipped. "
-                                + "Run `sudo launchaudit scan` for full coverage."
+                            title: "^[\(blocked.count) category](inflect: true) could not be fully read",
+                            detail: "Turn on the privileged helper, or run `sudo launchaudit scan` in Terminal, for full coverage."
                         )
                     }
-
                     if !result.hadAuthoritativeLaunchdState {
                         coverageRow(
                             symbol: "questionmark.circle",
                             title: "launchd enable/disable state is unverified",
-                            detail: "The override database needs root to read, so "
-                                + "Enabled/Disabled comes from each plist and can be wrong."
+                            detail: "launchd’s override database could not be read, so Enabled and Disabled come from each plist and can be wrong."
                         )
                     }
-
                     ForEach(result.errors) { error in
                         CoverageErrorRow(error: error) {
-                            if let category = error.category { navigateToCategory(category) }
+                            if let category = error.category {
+                                viewModel.sidebarSelection = .category(category)
+                            }
                         }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(4)
+            } label: {
+                Label("Scan Coverage", systemImage: "exclamationmark.shield")
             }
         }
     }
 
-    private func coverageRow(symbol: String, title: String, detail: String) -> some View {
+    /// `LocalizedStringKey`, not `String`, so the Markdown is rendered.
+    private func coverageRow(
+        symbol: String, title: LocalizedStringKey, detail: LocalizedStringKey
+    ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: symbol)
                 .foregroundStyle(.secondary)
@@ -254,57 +215,8 @@ struct DashboardView: View {
             }
             Spacer(minLength: 0)
         }
+        .padding(.horizontal, 6)
         .accessibilityElement(children: .combine)
-    }
-
-    // MARK: - Navigation Actions
-
-    private func navigateToCategory(_ category: PersistenceCategory) {
-        selection = .category(category)
-    }
-
-    private func navigateToItem(_ item: PersistenceItem) {
-        // Set both in one update. The previous version navigated and then set the
-        // selection 0.1s later via `asyncAfter`, which raced a slow first render.
-        selection = .category(item.category)
-        selectedItem = item
-    }
-
-    /// Clear every filter and show the whole inventory.
-    ///
-    /// The summary cards used to only mutate a filter that the dashboard itself did
-    /// not apply, so clicking "Critical — 2" changed a toolbar picker and nothing
-    /// else on screen. They now navigate to the matching list.
-    private func navigateClearing() {
-        viewModel.minimumRiskFilter = nil
-        viewModel.showOnlyUnsigned = false
-        viewModel.showOnlyThirdParty = false
-        viewModel.searchText = ""
-        selection = .allItems
-    }
-
-    private func filterByRisk(_ level: RiskLevel) {
-        viewModel.minimumRiskFilter = level
-        viewModel.showOnlyUnsigned = false
-        viewModel.showOnlyThirdParty = false
-        viewModel.searchText = ""
-        selection = .allItems
-    }
-
-    private func filterUnsigned() {
-        viewModel.searchText = ""
-        viewModel.minimumRiskFilter = nil
-        viewModel.showOnlyThirdParty = false
-        viewModel.showOnlyUnsigned.toggle()
-        if viewModel.showOnlyUnsigned { selection = .allItems }
-    }
-
-    private func filterThirdParty() {
-        defer { if viewModel.showOnlyThirdParty { selection = .allItems } }
-        viewModel.searchText = ""
-        viewModel.minimumRiskFilter = nil
-        viewModel.showOnlyUnsigned = false
-        viewModel.showOnlyThirdParty.toggle()
     }
 }
 
@@ -317,33 +229,22 @@ private struct RiskDistributionView: View {
     let onSelect: (RiskLevel) -> Void
 
     @State private var hoveredRiskLevel: RiskLevel?
-    @State private var selectedAngleValue: Double?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GroupBox("Risk Distribution") {
             if stats.total > 0 {
                 donutChart
                     .frame(height: 200)
-
-                // Hover tooltip under the chart
-                if let hovered = hoveredRiskLevel {
-                    let count = stats.count(hovered)
-                    HStack(spacing: 6) {
-                        Circle().fill(hovered.color).frame(width: 10, height: 10)
-                        Text("\(hovered.displayName): \(count) item\(count == 1 ? "" : "s")")
-                            .font(.callout.weight(.medium))
-                        Text("— click to filter")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                    .transition(.opacity)
-                }
-
+                    // The legend below says the same in buttons.
+                    .accessibilityHidden(true)
                 legend
+            } else {
+                Text("No items to show.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity)
     }
 
     private var donutChart: some View {
@@ -359,13 +260,15 @@ private struct RiskDistributionView: View {
                 .foregroundStyle(slice.level.color)
                 .opacity(hoveredRiskLevel == nil || hoveredRiskLevel == slice.level ? 1.0 : 0.35)
                 .annotation(position: .overlay) {
-                    Text("\(slice.count)")
-                        .font(hoveredRiskLevel == slice.level ? .caption.bold() : .caption2.bold())
-                        .foregroundStyle(.white)
+                    // A sliver has no room for its number; the legend has it.
+                    if Double(slice.count) / Double(stats.total) >= 0.04 {
+                        Text("\(slice.count)")
+                            .font(.caption2.bold())
+                            .foregroundStyle(slice.level.onColor)
+                    }
                 }
             }
         }
-        .chartAngleSelection(value: $selectedAngleValue)
         .chartOverlay { _ in
             GeometryReader { geo in
                 Rectangle()
@@ -375,7 +278,7 @@ private struct RiskDistributionView: View {
                         let level: RiskLevel?
                         switch phase {
                         case .active(let loc):
-                            level = resolveHoveredSector(at: loc, in: geo.size, slices: slices)
+                            level = resolveSector(at: loc, in: geo.size, slices: slices)
                         case .ended:
                             level = nil
                         }
@@ -384,36 +287,18 @@ private struct RiskDistributionView: View {
                         if level != hoveredRiskLevel { hoveredRiskLevel = level }
                     }
                     .onTapGesture { loc in
-                        if let level = resolveHoveredSector(at: loc, in: geo.size, slices: slices) {
+                        if let level = resolveSector(at: loc, in: geo.size, slices: slices) {
                             onSelect(level)
                         }
                     }
             }
         }
-        .animation(.easeInOut(duration: 0.15), value: hoveredRiskLevel)
-        .onChange(of: selectedAngleValue) { _, newValue in
-            if let angle = newValue, let level = Self.riskLevel(forAngle: angle, slices: slices) {
-                onSelect(level)
-                selectedAngleValue = nil
-            }
-        }
-    }
-
-    /// Given a cumulative angle value from the chart, resolve which risk level it falls in.
-    private static func riskLevel(
-        forAngle angle: Double,
-        slices: [(level: RiskLevel, count: Int)]
-    ) -> RiskLevel? {
-        var cumulative = 0.0
-        for slice in slices {
-            cumulative += Double(slice.count)
-            if angle <= cumulative { return slice.level }
-        }
-        return slices.last?.level
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: hoveredRiskLevel)
+        .help(hoveredRiskLevel.map { "Show \($0.displayName.lowercased()) risk items" } ?? "")
     }
 
     /// Convert a point inside the chart frame to the risk level whose sector it falls in.
-    private func resolveHoveredSector(
+    private func resolveSector(
         at location: CGPoint,
         in size: CGSize,
         slices: [(level: RiskLevel, count: Int)]
@@ -432,36 +317,45 @@ private struct RiskDistributionView: View {
         var angle = atan2(dx, -dy) // radians from 12-o'clock, clockwise
         if angle < 0 { angle += 2 * .pi }
 
-        let totalCount = slices.reduce(0) { $0 + $1.count }
-        guard totalCount > 0 else { return nil }
-
-        let fraction = angle / (2 * .pi)
-        return Self.riskLevel(forAngle: fraction * Double(totalCount), slices: slices)
+        let target = angle / (2 * .pi) * Double(slices.reduce(0) { $0 + $1.count })
+        var cumulative = 0.0
+        for slice in slices {
+            cumulative += Double(slice.count)
+            if target <= cumulative { return slice.level }
+        }
+        return slices.last?.level
     }
 
     private var legend: some View {
-        HStack(spacing: 12) {
-            ForEach(RiskLevel.allCases, id: \.self) { level in
+        FlowLayout(spacing: 6) {
+            ForEach(RiskLevel.allCases.reversed(), id: \.self) { level in
+                let count = stats.count(level)
                 Button {
                     onSelect(level)
                 } label: {
                     HStack(spacing: 4) {
-                        Circle().fill(level.color).frame(width: 8, height: 8)
-                        Text("\(level.displayName) (\(stats.count(level)))")
-                            .font(.caption)
+                        // The level's own glyph rather than a dot: a dot says which
+                        // level only by its color.
+                        Image(systemName: level.sfSymbol)
+                            .foregroundStyle(level.glyphColor)
+                        Text("\(level.displayName) (\(count))")
                     }
+                    .font(.caption)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .background(
                         hoveredRiskLevel == level ? level.color.opacity(0.15) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 4)
                     )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(count == 0)
                 .onHover { inside in
                     if inside { hoveredRiskLevel = level } else if hoveredRiskLevel == level { hoveredRiskLevel = nil }
                 }
-                .help("Filter to \(level.displayName.lowercased()) risk items")
+                .help("Show \(level.displayName.lowercased()) risk items")
+                .accessibilityLabel("\(level.accessibilityDescription), \(count)")
             }
         }
     }
@@ -484,7 +378,7 @@ private struct CategoryBreakdownView: View {
                         y: .value("Category", item.category.displayName)
                     )
                     .foregroundStyle(
-                        hoveredCategory == item.category ? Color.blue : Color.blue.opacity(0.7)
+                        Color.accentColor.opacity(hoveredCategory == item.category ? 1 : 0.7)
                     )
                 }
                 .frame(height: 250)
@@ -495,9 +389,12 @@ private struct CategoryBreakdownView: View {
                     }
                 }
                 .padding(.top, 4)
+            } else {
+                Text("No items to show.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity)
     }
 
     private func chip(_ category: PersistenceCategory) -> some View {
@@ -509,13 +406,15 @@ private struct CategoryBreakdownView: View {
                     .font(.caption2)
                 Text(category.displayName)
                     .font(.caption)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(
-                hoveredCategory == category ? Color.blue.opacity(0.15) : Color.clear,
+                Color.accentColor.opacity(hoveredCategory == category ? 0.15 : 0),
                 in: RoundedRectangle(cornerRadius: 6)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { inside in
@@ -528,56 +427,42 @@ private struct CategoryBreakdownView: View {
 // MARK: - Attention Row
 
 private struct AttentionRow: View {
+    @Environment(ScanViewModel.self) private var viewModel
     let item: PersistenceItem
-    let onOpen: () -> Void
-    let onShowDetails: () -> Void
-    let onGoToCategory: () -> Void
-
-    @State private var isHovered = false
 
     var body: some View {
-        HStack {
-            RiskBadge(level: item.riskLevel)
-            Text(item.name)
-                .lineLimit(1)
-            Spacer()
-            Text(item.category.displayName)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(isHovered ? Color.blue.opacity(0.1) : Color.clear, in: Capsule())
-            if let reason = item.riskReasons.first {
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
+        Button { viewModel.reveal(item) } label: {
+            HStack(spacing: 8) {
+                RiskBadge(level: item.riskLevel)
+                    .frame(width: 78, alignment: .leading)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text([item.category.displayName, item.riskReasons.first]
+                        .compactMap { $0 }.joined(separator: " — "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
-            Image(systemName: "chevron.right")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 6)
-        .background(
-            isHovered ? Color.primary.opacity(0.04) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 6)
-        )
-        .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
-        .onTapGesture(perform: onOpen)
+        .buttonStyle(RowButtonStyle())
+        .help(item.riskReasons.joined(separator: "\n"))
         .contextMenu {
-            Button("View Details", action: onShowDetails)
-            Button("Go to \(item.category.displayName)", action: onGoToCategory)
+            Button("View Details") { viewModel.inspect(item) }
+            Button("Go to \(item.category.displayName)") {
+                viewModel.sidebarSelection = .category(item.category)
+            }
             if let path = item.configPath ?? item.executablePath {
                 Divider()
-                Button("Reveal in Finder") {
-                    NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
-                }
-                Button("Copy Path") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(path, forType: .string)
-                }
+                RevealMenuItem(path: path)
+                Button("Copy Path") { Pasteboard.copy(path) }
             }
         }
     }
@@ -589,44 +474,31 @@ private struct CoverageErrorRow: View {
     let error: ScanError
     let action: () -> Void
 
-    @State private var isHovered = false
-
     var body: some View {
-        // A real Button, so it is keyboard-reachable and announced as a control.
-        // These used to be `.onTapGesture` on a plain HStack.
         Button(action: action) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: error.isPermissionDenied
                       ? "lock.fill" : "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(error.category?.displayName ?? "Scan")
                         .fontWeight(.medium)
                     Text(error.message)
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
                 if error.category != nil {
                     Image(systemName: "chevron.right")
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.vertical, 4)
-            .padding(.horizontal, 6)
-            .background(
-                isHovered ? AnyShapeStyle(.selection) : AnyShapeStyle(.clear),
-                in: RoundedRectangle(cornerRadius: 6)
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RowButtonStyle())
         .disabled(error.category == nil)
-        .onHover { isHovered = $0 }
         .accessibilityLabel(
             "\(error.category?.displayName ?? "Scan") coverage issue: \(error.message)"
         )
@@ -634,9 +506,9 @@ private struct CoverageErrorRow: View {
     }
 }
 
-// MARK: - Interactive Summary Card
+// MARK: - Summary Card
 
-struct InteractiveSummaryCard: View {
+private struct SummaryCard: View {
     let title: String
     let value: Int
     let icon: String
@@ -644,85 +516,32 @@ struct InteractiveSummaryCard: View {
     let help: String
     let action: () -> Void
 
-    @State private var isHovered = false
-
     var body: some View {
-        GroupBox {
-            VStack(spacing: 8) {
+        Button(action: action) {
+            VStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.title2)
                     .foregroundStyle(color)
+                    // Symbols differ in height; without this the cards did too.
+                    .frame(height: 24)
                 Text("\(value)")
                     .font(.title.bold())
                     .monospacedDigit()
                 Text(title)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    // Scaled-down text is shorter, and would make its card shorter.
+                    .frame(height: 14)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 6)
         }
-        // A stroke rather than a scale-and-shadow effect: the old hover state
-        // rescaled and re-shadowed the whole card on every enter and exit, which
-        // forced an offscreen render pass per card.
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(isHovered ? color.opacity(0.5) : .clear, lineWidth: 2)
-        )
-        .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
-        .onTapGesture(perform: action)
+        .buttonStyle(CardButtonStyle(tint: color))
         .help(help)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(.default, action)
-    }
-}
-
-// `RiskBadge` and `RiskIndicator` live in RiskLevel+Presentation.swift, which
-// owns the contrast-checked palette and the per-level glyphs.
-
-// MARK: - Flow Layout for category chips
-
-struct FlowLayout: Layout {
-    var spacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let result = arrangeSubviews(proposal: proposal, subviews: subviews)
-        return result.size
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let result = arrangeSubviews(proposal: proposal, subviews: subviews)
-        for (index, position) in result.positions.enumerated() {
-            subviews[index].place(
-                at: CGPoint(x: bounds.minX + position.x, y: bounds.minY + position.y),
-                proposal: .unspecified
-            )
-        }
-    }
-
-    private func arrangeSubviews(proposal: ProposedViewSize, subviews: Subviews) -> (positions: [CGPoint], size: CGSize) {
-        let maxWidth = proposal.width ?? .infinity
-        var positions: [CGPoint] = []
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var maxX: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x + size.width > maxWidth, x > 0 {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            positions.append(CGPoint(x: x, y: y))
-            rowHeight = max(rowHeight, size.height)
-            x += size.width + spacing
-            maxX = max(maxX, x)
-        }
-
-        return (positions, CGSize(width: maxX, height: y + rowHeight))
+        .accessibilityLabel("\(title), \(value)")
+        .accessibilityHint(help)
     }
 }

@@ -13,21 +13,44 @@ public struct AppExtensionScanner: PersistenceScanner {
     public func scan() async throws -> ScanOutcome {
         var outcome = ScanOutcome()
 
+        // One query per account: pluginkit answers for whoever runs it, and under
+        // `sudo` that is root, which has no extensions of its own.
+        //
         // `-mAD` lists identifiers and versions only. The bundle path needs the
         // verbose form — without it `executablePath` was always nil and no app
         // extension was ever signature-verified.
-        guard let output = await ProcessRunner.shared.tryRun(
-            "/usr/bin/pluginkit", arguments: ["-mAvvv"], timeout: 20
-        ) else {
-            outcome.errors.append(ScanError(
-                category: category,
-                message: "pluginkit produced no output",
-                isPermissionDenied: false
-            ))
-            return outcome
-        }
+        var indexByKey: [String: Int] = [:]
+        for (user, _) in PathUtilities.scannableHomeDirectories() {
+            let output: String
+            do {
+                output = try await UserCommand.run(
+                    tool: "/usr/bin/pluginkit", arguments: ["-mAvvv"], user: user, timeout: 20
+                )
+            } catch {
+                outcome.errors.append(ScanError(
+                    category: category,
+                    message: "Could not list app extensions for \(user), so theirs are not "
+                        + "covered: \(error.localizedDescription)",
+                    isPermissionDenied: false,
+                    lostCoverage: true
+                ))
+                continue
+            }
 
-        outcome.items = parsePluginkitVerbose(output)
+            // Merge only against earlier accounts. One account listing a bundle twice
+            // means two registered copies, and both are worth showing.
+            let seenByOthers = indexByKey
+            for item in parsePluginkitVerbose(output) {
+                let key = "\(item.label ?? "")\u{1F}\(item.configPath ?? "")"
+                if let index = seenByOthers[key] {
+                    // Same bundle seen by another account: on for anyone is on.
+                    outcome.items[index].isEnabled = outcome.items[index].isEnabled || item.isEnabled
+                } else {
+                    indexByKey[key] = outcome.items.count
+                    outcome.items.append(item)
+                }
+            }
+        }
         return outcome
     }
 
@@ -40,14 +63,18 @@ public struct AppExtensionScanner: PersistenceScanner {
     ///              UUID = …
     ///      Display Name = iCloud Drive
     /// ```
-    /// A record starts at a line beginning with `+` or `-`; indented `Key = Value`
-    /// lines belong to it until the next record starts.
+    /// Attribute lines begin with a tab; any other non-empty line is a record. Its
+    /// first column is the user's election: `+` use, `-` ignore, `!` use for
+    /// debugging, `=` superseded by another version, `?` unknown, and a space for
+    /// no choice made, where the system default (on) applies.
     func parsePluginkitVerbose(_ output: String) -> [PersistenceItem] {
         var items: [PersistenceItem] = []
+        let homes = PathUtilities.scannableHomeDirectories()
 
         var identifier: String?
         var version: String?
         var enabled = true
+        var election: Character = " "
         var attributes: [String: String] = [:]
 
         func flush() {
@@ -71,17 +98,14 @@ public struct AppExtensionScanner: PersistenceScanner {
             var metadata: [String: PlistValue] = [:]
             metadata["Source"] = .string("pluginkit")
             for (key, value) in attributes { metadata[key] = .string(value) }
+            if election != " " { metadata["Election"] = .string(String(election)) }
             if let version { metadata["Version"] = .string(version) }
 
             // Path, not bundle identifier. An extension's identifier comes from
             // its own Info.plist and can claim `com.apple.*` freely.
             let owner: ItemOwner = {
                 guard let path else { return .system }
-                for (user, home) in PathUtilities.scannableHomeDirectories()
-                where path.hasPrefix(home) {
-                    return .user(user)
-                }
-                return .system
+                return homes.owner(ofPath: path)
             }()
 
             items.append(PersistenceItem(
@@ -108,11 +132,13 @@ public struct AppExtensionScanner: PersistenceScanner {
         for line in output.components(separatedBy: "\n") {
             if line.isEmpty { continue }
 
-            let isRecordStart = line.hasPrefix("+") || line.hasPrefix("-")
-            if isRecordStart {
-                flush()
-                enabled = line.hasPrefix("+")
+            if let marker = line.first, marker != "\t" {
                 let body = line.dropFirst().trimmingCharacters(in: .whitespaces)
+                flush()
+                // Trailing count, "(525 plug-ins)", is not a record.
+                guard !body.isEmpty, !body.hasPrefix("(") else { continue }
+                election = marker
+                enabled = marker != "-" && marker != "="
                 // "identifier(version)"
                 if let open = body.firstIndex(of: "(") {
                     identifier = String(body[body.startIndex..<open])

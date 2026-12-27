@@ -1,39 +1,46 @@
 import XCTest
 @testable import LaunchAudit
 
-@MainActor
-final class PrivilegeBannerVisibilityTests: XCTestCase {
+/// On `ViewModelTestCase` so that dismissals are not written to the real defaults.
+final class PrivilegeBannerVisibilityTests: ViewModelTestCase {
 
     func testBannerHiddenWhenStatusUnknown() {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .unknown
         XCTAssertFalse(vm.shouldShowPrivilegeBanner,
             "Pre-scan (status .unknown) should not show the banner")
     }
 
     func testBannerHiddenWhenEnabled() {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .enabled
         XCTAssertFalse(vm.shouldShowPrivilegeBanner,
             "Helper enabled — no need to nag the user")
     }
 
+    func testBannerOffersHelperThatIsNotInstalled() {
+        let vm = makeViewModel()
+        vm.privilegeStatus = .notInstalled
+        XCTAssertTrue(vm.shouldShowPrivilegeBanner,
+            "Nothing installs the helper unasked, so the banner has to offer it")
+    }
+
     func testBannerShownWhenRequiresApproval() {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .requiresApproval
         XCTAssertTrue(vm.shouldShowPrivilegeBanner,
             ".requiresApproval is the canonical reason to surface the banner")
     }
 
     func testBannerShownWhenInstallFailed() {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .failed("XPC connection failed")
         XCTAssertTrue(vm.shouldShowPrivilegeBanner,
             "Failure is also actionable — show the banner so the user can retry")
     }
 
     func testDismissHidesBannerEvenWhenRequiresApproval() {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .requiresApproval
         vm.dismissPrivilegeBanner()
         XCTAssertFalse(vm.shouldShowPrivilegeBanner,
@@ -41,7 +48,7 @@ final class PrivilegeBannerVisibilityTests: XCTestCase {
     }
 
     func testNewScanResetsDismissalIfStatusChanges() async {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .requiresApproval
         vm.dismissPrivilegeBanner()
         XCTAssertFalse(vm.shouldShowPrivilegeBanner)
@@ -56,14 +63,14 @@ final class PrivilegeBannerVisibilityTests: XCTestCase {
     // MARK: - Failure message exposure
 
     func testFailureMessageReachableForUI() {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .failed("XPC connection failed")
         XCTAssertEqual(vm.privilegeFailureMessage, "XPC connection failed",
             "UI must surface the failure message so users know what happened")
     }
 
     func testNoFailureMessageWhenNotFailed() {
-        let vm = ScanViewModel()
+        let vm = makeViewModel()
         vm.privilegeStatus = .requiresApproval
         XCTAssertNil(vm.privilegeFailureMessage)
     }

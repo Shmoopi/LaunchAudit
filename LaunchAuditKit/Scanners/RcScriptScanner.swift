@@ -34,7 +34,8 @@ public struct RcScriptScanner: PersistenceScanner {
 
             // Include the content preview — the whole point of an rc script is what
             // it runs, and there is no separate binary to verify.
-            if let content = try? SafeRead.text(atPath: path, maxBytes: 256 * 1024) {
+            do {
+                let content = try SafeRead.text(atPath: path, maxBytes: 256 * 1024)
                 let meaningful = content
                     .components(separatedBy: .newlines)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -43,13 +44,8 @@ public struct RcScriptScanner: PersistenceScanner {
                     reasons.append("Runs: \(meaningful.prefix(3).joined(separator: "; "))")
                 }
                 reasons.append(contentsOf: ShellProfileScanner.suspiciousReasons(in: content))
-            } else {
-                outcome.errors.append(ScanError(
-                    category: category,
-                    path: path,
-                    message: "rc script exists but could not be read",
-                    isPermissionDenied: !PathUtilities.isRoot
-                ))
+            } catch {
+                outcome.errors.append(scanError(error, path: path))
             }
 
             outcome.items.append(PersistenceItem(

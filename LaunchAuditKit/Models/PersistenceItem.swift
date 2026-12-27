@@ -170,23 +170,32 @@ extension PersistenceItem {
         // software, and that is the most common shape of real persistence.
         if isInterpreterFronted { return false }
 
+        // Who registered it? With no known configuration there is no answer, and
+        // an Apple binary anyone could have scheduled is not Apple's persistence.
+        guard let config = configPath else { return false }
+
         guard let info = signingInfo else {
             // No signature evidence at all. The one case where that is expected
             // and safe is content on the sealed system volume, which SIP
             // protects and which carries no separate executable to verify.
-            return configPath.map(PathUtilities.isAppleOwnedPath) ?? false
+            return PathUtilities.isAppleOwnedPath(config)
         }
 
-        guard info.isAppleSigned else { return false }
-
-        // Apple's binary, but who registered it? A third-party plist pointing at
-        // an Apple tool is third-party persistence. That question does not arise
-        // when the configuration is sealed inside the same signature.
-        if let config = configPath, !PathUtilities.isAppleOwnedPath(config),
-           !isConfigCoveredBySignature {
-            return false
+        guard info.isAppleSigned else {
+            // Apple ships a few unsigned scripts (`locate.updatedb`) and one daemon
+            // only root may read (`cupsd`). Where SIP protects both the registration
+            // and the program, that is proof enough. A signature that is present but
+            // bad is never excused.
+            guard info.status == .unsigned || info.status == .unreadable,
+                  let target = signatureTargetPath else { return false }
+            return PathUtilities.isAppleOwnedPath(config)
+                && PathUtilities.isAppleOwnedPath(target)
         }
-        return true
+
+        // A third-party plist pointing at an Apple tool is third-party
+        // persistence. That question does not arise when the configuration is
+        // sealed inside the same signature.
+        return PathUtilities.isAppleOwnedPath(config) || isConfigCoveredBySignature
     }
 
     /// The file whose code signature vouches for this item.
@@ -202,6 +211,12 @@ extension PersistenceItem {
     /// individually signed: the volume seal covers them, so "verifying" either
     /// would wrongly report them as unsigned.
     public var signatureTargetPath: String? {
+        // Cron hands every line to a shell, whose own signature says nothing. When
+        // the line starts a compiled program, that is the one to check.
+        if let program = commandTargets.first(where: {
+            !$0.isInterpreted && PathUtilities.isMachO($0.path)
+                && !Interpreters.isInterpreter($0.path)
+        }) { return program.path }
         if let path = effectiveExecutablePath { return path }
         if let config = configPath, !PathUtilities.isAppleOwnedPath(config),
            PathUtilities.isSignedBundle(config) {
@@ -212,12 +227,14 @@ extension PersistenceItem {
 
     /// True when the configuration is part of the signed code — a bundle whose
     /// signature seals its own `Info.plist` — rather than a separate file that
-    /// merely points at a signed binary.
+    /// merely points at a signed binary. Also true when they are the same file, as
+    /// for a PAM module or a privileged helper listed by its own path.
     public var isConfigCoveredBySignature: Bool {
-        guard let config = configPath, PathUtilities.isSignedBundle(config),
-              let target = signatureTargetPath else { return false }
+        guard let config = configPath, let target = signatureTargetPath else { return false }
+        if target == config { return true }
+        guard PathUtilities.isSignedBundle(config) else { return false }
         let bundle = config.hasSuffix("/") ? config : config + "/"
-        return target == config || target.hasPrefix(bundle)
+        return target.hasPrefix(bundle)
     }
 
     /// True when this item lives somewhere only Apple writes and SIP protects.
@@ -231,20 +248,100 @@ extension PersistenceItem {
     }
 
     /// True when the registered executable is a general-purpose interpreter, so
-    /// the real payload is in `arguments` rather than the binary.
-    public var isInterpreterFronted: Bool {
-        guard let executable = executablePath else { return false }
-        guard Interpreters.isInterpreter(executable) else { return false }
-        // Only meaningful if something is actually being passed to it.
-        return interpretedPayload != nil
+    /// the real payload is somewhere other than the binary.
+    ///
+    /// Also true when no payload could be recognized: `/bin/sh` reading a script
+    /// from `StandardInPath` is not made trustworthy by Apple's signature on
+    /// `/bin/sh`.
+    public var isInterpreterFronted: Bool { interpreterPath != nil }
+
+    /// The interpreter this item runs, if it runs one.
+    ///
+    /// Covers a renamed copy as well: `~/Library/updater` that is really
+    /// `/bin/bash` still carries the identifier `com.apple.bash` in its signature.
+    var interpreterPath: String? {
+        guard let executable = executablePath else { return nil }
+        if Interpreters.isInterpreter(executable) { return executable }
+        if let info = signingInfo, info.isAppleSigned, let identifier = info.bundleIdentifier {
+            return Interpreters.canonicalPath(forAppleIdentifier: identifier)
+        }
+        return nil
+    }
+
+    /// How `arguments` is laid out. launchd's `ProgramArguments` always begins
+    /// with argv[0], whose value is arbitrary; other scanners vary.
+    var argumentConvention: Interpreters.ArgumentConvention {
+        switch category {
+        case .launchAgents, .launchDaemons: return .includesProcessName
+        default: return .automatic
+        }
+    }
+
+    /// `arguments` without argv[0].
+    var argumentsAfterProcessName: [String] {
+        switch argumentConvention {
+        case .includesProcessName:
+            return Array(arguments.dropFirst())
+        case .argumentsOnly:
+            return arguments
+        case .automatic:
+            guard let first = arguments.first, let executable = executablePath,
+                  first == executable || (first as NSString).lastPathComponent
+                    == (executable as NSString).lastPathComponent
+            else { return arguments }
+            return Array(arguments.dropFirst())
+        }
+    }
+
+    /// What the interpreter ends up running, including through wrappers and
+    /// launchd's `StandardInPath`. `nil` when this is not an interpreter.
+    var interpreterResolution: Interpreters.Resolution? {
+        guard let interpreter = interpreterPath else { return nil }
+        var resolution = Interpreters.resolve(
+            interpreter: interpreter, arguments: arguments, convention: argumentConvention
+        )
+        let readsStdin: Bool = {
+            switch resolution.kind {
+            case .none, .script("/dev/stdin"), .script("/dev/fd/0"): return true
+            default: return false
+            }
+        }()
+        if readsStdin {
+            if let input = rawMetadata["StandardInPath"]?.stringValue,
+               !input.isEmpty, input != "/dev/null" {
+                resolution.kind = .script(input)
+            } else {
+                resolution.kind = .none
+            }
+        }
+        // launchd runs the job from WorkingDirectory, so `sh run.sh` is relative
+        // to that rather than to wherever LaunchAudit was started.
+        if case .script(let path) = resolution.kind, !path.hasPrefix("/"),
+           let directory = rawMetadata["WorkingDirectory"]?.stringValue,
+           directory.hasPrefix("/") {
+            resolution.kind = .script((directory as NSString).appendingPathComponent(path))
+        }
+        return resolution
+    }
+
+    /// The programs a cron entry's command line starts. Empty for everything else.
+    var commandTargets: [ShellCommand.Target] {
+        guard category == .cronJobs, case .inline(let body)? = interpreterResolution?.kind else {
+            return []
+        }
+        let home: String? = {
+            switch owner {
+            case .system: return "/private/var/root"
+            case .user(let name): return NSHomeDirectoryForUser(name)
+            }
+        }()
+        return ShellCommand.targets(in: body, home: home)
     }
 
     /// The script or inline command an interpreter-fronted item will execute.
-    public var interpretedPayload: InterpreterPayload? {
-        guard let executable = executablePath,
-              Interpreters.isInterpreter(executable) else { return nil }
-        return Interpreters.payload(interpreter: executable, arguments: arguments)
-    }
+    /// `nil` for an interpreter whose payload could not be recognized; check
+    /// `isInterpreterFronted` to tell that apart from an ordinary binary.
+    public var interpretedPayload: InterpreterPayload? { interpreterResolution?.payload }
 
     /// The path whose trustworthiness actually determines this item's risk: the
     /// interpreted script when there is one, otherwise the executable.

@@ -4,22 +4,44 @@ public struct DylibInjectionScanner: PersistenceScanner {
     public let category = PersistenceCategory.dylibInjection
     public let requiresPrivilege = false
 
+    private let homes: [ScannedHome]
+    private let launchdConf: String
+    private let systemLaunchdDirectories: [String]
+
     public var scanPaths: [String] {
-        [
-            "/etc/launchd.conf",
-            PathUtilities.expandTilde("~/.MacOSX/environment.plist")
-        ]
+        [launchdConf] + systemLaunchdDirectories + homes.flatMap {
+            [Self.environmentPlist($0.home), Self.launchAgents($0.home)]
+        }
     }
 
-    public init() {}
+    public init() { self.init(homes: PathUtilities.scannableHomeDirectories()) }
+
+    init(
+        homes: [ScannedHome],
+        launchdConf: String = "/etc/launchd.conf",
+        systemLaunchdDirectories: [String] = ["/Library/LaunchDaemons", "/Library/LaunchAgents"]
+    ) {
+        self.homes = homes
+        self.launchdConf = launchdConf
+        self.systemLaunchdDirectories = systemLaunchdDirectories
+    }
+
+    private static func environmentPlist(_ home: String) -> String {
+        (home as NSString).appendingPathComponent(".MacOSX/environment.plist")
+    }
+
+    private static func launchAgents(_ home: String) -> String {
+        (home as NSString).appendingPathComponent("Library/LaunchAgents")
+    }
 
     public func scan() async throws -> ScanOutcome {
         var items: [PersistenceItem] = []
+        var errors: [ScanError] = []
 
         // Check /etc/launchd.conf (deprecated but still worth checking)
-        let launchdConf = "/etc/launchd.conf"
-        if PathUtilities.exists(launchdConf) {
-            if let content = try? String(contentsOfFile: launchdConf, encoding: .utf8) {
+        if PathStatus.of(launchdConf) != .absent {
+            do {
+                let content = try SafeRead.text(atPath: launchdConf)
                 let timestamps = PathUtilities.timestamps(for: launchdConf)
                 for line in content.components(separatedBy: "\n") {
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -54,12 +76,15 @@ public struct DylibInjectionScanner: PersistenceScanner {
                         rawMetadata: ["Content": .string(content.prefix(500).description)]
                     ))
                 }
+            } catch {
+                errors.append(scanError(error, path: launchdConf))
             }
         }
 
         // Check ~/.MacOSX/environment.plist (deprecated)
-        let envPlist = PathUtilities.expandTilde("~/.MacOSX/environment.plist")
-        if PathUtilities.exists(envPlist) {
+        for (user, home) in homes {
+            let envPlist = Self.environmentPlist(home)
+            guard PathStatus.of(envPlist) != .absent else { continue }
             let timestamps = PathUtilities.timestamps(for: envPlist)
             var metadata: [String: PlistValue] = ["Source": .string("environment.plist")]
             var riskReasons = ["Deprecated ~/.MacOSX/environment.plist exists"]
@@ -68,12 +93,15 @@ public struct DylibInjectionScanner: PersistenceScanner {
             // `dict_has_dyld` to decide the risk level, so under a concurrent write
             // the reported metadata could disagree with the verdict derived from it.
             var hasDyld = false
-            if let dict = try? PlistParser().parse(at: envPlist) {
+            do {
+                let dict = try PlistParser().parse(at: envPlist)
                 metadata.merge(PlistParser().toMetadata(dict)) { _, new in new }
                 if dict["DYLD_INSERT_LIBRARIES"] != nil {
                     hasDyld = true
                     riskReasons.append("Contains DYLD_INSERT_LIBRARIES")
                 }
+            } catch {
+                errors.append(scanError(error, path: envPlist))
             }
 
             items.append(PersistenceItem(
@@ -82,7 +110,7 @@ public struct DylibInjectionScanner: PersistenceScanner {
                 configPath: envPlist,
                 isEnabled: true,
                 runContext: .login,
-                owner: .user(PathUtilities.currentUser),
+                owner: .user(user),
                 riskLevel: hasDyld ? .critical : .medium,
                 riskReasons: riskReasons,
                 timestamps: timestamps,
@@ -91,15 +119,16 @@ public struct DylibInjectionScanner: PersistenceScanner {
         }
 
         // Scan all launchd plists for DYLD_INSERT_LIBRARIES in EnvironmentVariables
-        let launchdDirs = [
-            "/Library/LaunchDaemons",
-            "/Library/LaunchAgents",
-            PathUtilities.expandTilde("~/Library/LaunchAgents")
-        ]
+        let launchdDirs: [(path: String, owner: ItemOwner)] =
+            systemLaunchdDirectories.map { ($0, .system) }
+            + homes.map { (Self.launchAgents($0.home), .user($0.user)) }
 
-        for dir in launchdDirs {
-            let plists = PathUtilities.listFiles(in: dir, withExtension: "plist")
+        for (dir, owner) in launchdDirs {
+            // Dotfiles included: launchd does not skip them.
+            let (plists, listErrors) = entries(in: dir, withExtension: "plist", includeHidden: true)
+            errors += listErrors
             for plistPath in plists {
+                // A plist that cannot be parsed is reported by the launchd scanners.
                 guard let dict = try? PlistParser().parse(at: plistPath),
                       let envVars = dict["EnvironmentVariables"] as? [String: Any],
                       envVars["DYLD_INSERT_LIBRARIES"] != nil else { continue }
@@ -117,16 +146,7 @@ public struct DylibInjectionScanner: PersistenceScanner {
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .filter { !$0.isEmpty }
 
-                // Derive from the plist's own location instead of hardcoding
-                // root-at-boot, which mislabelled every ~/Library/LaunchAgents hit.
                 let isDaemon = dir.hasSuffix("LaunchDaemons")
-                let owner: ItemOwner = {
-                    for (user, home) in PathUtilities.scannableHomeDirectories()
-                    where plistPath.hasPrefix(home) {
-                        return .user(user)
-                    }
-                    return .system
-                }()
 
                 var reasons = ["DYLD_INSERT_LIBRARIES found in launchd plist"]
                 for dylib in dylibs {
@@ -157,6 +177,6 @@ public struct DylibInjectionScanner: PersistenceScanner {
             }
         }
 
-        return ScanOutcome(items: items)
+        return ScanOutcome(items: items, errors: errors)
     }
 }

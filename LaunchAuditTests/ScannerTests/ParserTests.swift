@@ -192,7 +192,7 @@ final class ParserTests: XCTestCase {
 
     // MARK: - profiles
 
-    func testProfilesXMLIncludesPerUserDomains() {
+    func testProfilesXMLIncludesPerUserDomains() throws {
         // Reading only `_computerlevel`, as the old parser did, dropped every
         // user-scoped profile.
         let xml = """
@@ -216,7 +216,7 @@ final class ParserTests: XCTestCase {
         </dict>
         </plist>
         """
-        let items = ProfileScanner().parseProfilesXML(xml)
+        let items = try ProfileScanner().parseProfilesXML(xml)
         XCTAssertEqual(items.count, 2)
         XCTAssertTrue(items.contains { $0.owner == .system && $0.name == "Device Config" })
         XCTAssertTrue(items.contains { $0.owner == .user("alice") && $0.name == "User Config" })

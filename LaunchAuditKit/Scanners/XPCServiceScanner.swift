@@ -19,7 +19,7 @@ public struct XPCServiceScanner: PersistenceScanner {
         "/Library/Developer/XPCServices",
     ]
 
-    /// Bundles whose `Contents/XPCServices` is worth walking. Deliberately
+    /// Bundles whose embedded XPC services are worth walking. Deliberately
     /// top-level only — recursing every application directory is unbounded.
     private var applicationDirectories: [String] {
         var directories = ["/Applications", "/Applications/Utilities", "/Library/Frameworks"]
@@ -45,15 +45,12 @@ public struct XPCServiceScanner: PersistenceScanner {
             runContext: .onDemand
         ))
 
-        // Embedded services: <bundle>/Contents/XPCServices/*.xpc
         for container in applicationDirectories {
-            guard PathUtilities.exists(container) else { continue }
-            let bundles = PathUtilities.listBundles(
-                in: container, withExtensions: ["app", "framework"]
-            )
-            let embedded = bundles.map {
-                ($0 as NSString).appendingPathComponent("Contents/XPCServices")
-            }
+            let (contents, errors) = entries(in: container, includeDirectories: true)
+            outcome.errors += errors
+            let embedded = contents
+                .filter { ["app", "framework"].contains(($0 as NSString).pathExtension) }
+                .flatMap(Self.embeddedServiceDirectories)
             let owner: ItemOwner = {
                 for (user, home) in PathUtilities.scannableHomeDirectories()
                 where container.hasPrefix(home) {
@@ -62,7 +59,7 @@ public struct XPCServiceScanner: PersistenceScanner {
                 return .system
             }()
             outcome.merge(helper.scanBundles(
-                in: embedded.filter { PathUtilities.exists($0) },
+                in: embedded,
                 bundleExtension: "xpc",
                 category: category,
                 owner: owner,
@@ -71,5 +68,18 @@ public struct XPCServiceScanner: PersistenceScanner {
         }
 
         return outcome
+    }
+
+    /// Where a bundle keeps its XPC services.
+    ///
+    /// An app uses `Contents/XPCServices`. A framework has no `Contents`: services
+    /// are under the current version, usually with a top-level symlink to them, so
+    /// the same directory reached both ways is returned once.
+    static func embeddedServiceDirectories(in bundle: String) -> [String] {
+        var seen = Set<String>()
+        return ["Contents/XPCServices", "Versions/Current/XPCServices", "XPCServices"]
+            .map { (bundle as NSString).appendingPathComponent($0) }
+            .filter { PathStatus.of($0) != .absent }
+            .filter { seen.insert(($0 as NSString).resolvingSymlinksInPath).inserted }
     }
 }

@@ -12,55 +12,41 @@ public struct PrinterPluginScanner: PersistenceScanner {
         "/Library/Printers/PPDs/Contents/Resources",
     ]
 
-    private let vendorRoot = "/Library/Printers"
+    private let vendorRoot: String
+
+    private static let bundleExtensions = ["plugin", "bundle", "driver", "app"]
+
+    /// Folders that hold only artwork and PPD text, with no loadable code.
+    private static let resourceDirectories: Set<String> = ["Icons", "PPDs"]
+
+    /// Levels of folders below the root to search. Vendors nest freely:
+    /// `Canon/BJPrinter/Filters/Raster2CanonIJ/Raster2CanonIJ.bundle` is four down
+    /// and EPSON's utility bundles are five.
+    private static let maximumDepth = 6
 
     public var scanPaths: [String] { [vendorRoot] + filterDirectories }
 
-    public init() {}
+    public init() { self.init(vendorRoot: "/Library/Printers") }
+
+    init(vendorRoot: String) { self.vendorRoot = vendorRoot }
 
     public func scan() async throws -> ScanOutcome {
         var outcome = ScanOutcome()
 
         // Vendor driver bundles.
         //
-        // The previous implementation listed the *top level* of /Library/Printers
-        // and reported each entry as a plugin — which on a normal machine means
-        // `Icons` and `PPDs` were reported as printer plugins while the actual
-        // driver and filter binaries nested under `Canon/` and `EPSON/` were never
-        // reached. Descend one level and look for real bundles.
-        let (vendors, vendorErrors) = entries(
-            in: vendorRoot, includeDirectories: true
-        )
-        outcome.errors += vendorErrors
-
-        let helper = DirectoryBundleScanner()
-        let bundleExtensions = ["plugin", "bundle", "driver", "app"]
-
-        for vendor in vendors where PathUtilities.isDirectory(vendor) {
-            let name = (vendor as NSString).lastPathComponent
-            // Resource directories, not plugin containers.
-            guard !["Icons", "PPDs", "PPD Plugins"].contains(name) else { continue }
-
-            // A vendor directory may itself be a bundle, or contain them.
-            if bundleExtensions.contains((vendor as NSString).pathExtension) {
-                outcome.merge(helper.scanBundles(
-                    in: [vendorRoot],
-                    bundleExtensions: bundleExtensions,
-                    category: category,
-                    owner: .system,
-                    runContext: .onDemand
-                ))
-                continue
-            }
-
-            outcome.merge(helper.scanBundles(
-                in: [vendor, (vendor as NSString).appendingPathComponent("Contents/Plugins")],
-                bundleExtensions: bundleExtensions,
-                category: category,
-                owner: .system,
-                runContext: .onDemand
-            ))
-        }
+        // The top level holds vendor folders, not plugins, and the drivers sit at
+        // whatever depth the vendor chose. Find every folder that directly contains
+        // a bundle, then scan each once.
+        let (containers, containerErrors) = bundleContainers()
+        outcome.errors += containerErrors
+        outcome.merge(DirectoryBundleScanner().scanBundles(
+            in: containers,
+            bundleExtensions: Self.bundleExtensions,
+            category: category,
+            owner: .system,
+            runContext: .onDemand
+        ))
 
         // CUPS filters and backends are plain executables, not bundles.
         for directory in filterDirectories {
@@ -88,5 +74,37 @@ public struct PrinterPluginScanner: PersistenceScanner {
         }
 
         return outcome
+    }
+
+    /// Folders under the vendor root that directly contain at least one bundle.
+    /// Does not descend into bundles or follow symlinks.
+    private func bundleContainers() -> ([String], [ScanError]) {
+        var containers: [String] = []
+        var errors: [ScanError] = []
+
+        func visit(_ directory: String, depth: Int) {
+            let (children, listErrors) = entries(in: directory, includeDirectories: true)
+            errors += listErrors
+            var hasBundle = false
+            for child in children.sorted() {
+                if Self.bundleExtensions.contains((child as NSString).pathExtension) {
+                    hasBundle = true
+                } else if depth < Self.maximumDepth,
+                          !(depth == 0 && Self.resourceDirectories.contains(
+                              (child as NSString).lastPathComponent)),
+                          Self.isRealDirectory(child) {
+                    visit(child, depth: depth + 1)
+                }
+            }
+            if hasBundle { containers.append(directory) }
+        }
+
+        visit(vendorRoot, depth: 0)
+        return (containers, errors)
+    }
+
+    private static func isRealDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
     }
 }

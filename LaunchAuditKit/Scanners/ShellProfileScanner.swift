@@ -17,6 +17,7 @@ public struct ShellProfileScanner: PersistenceScanner {
         "/etc/zlogout",
         "/etc/csh.cshrc",
         "/etc/csh.login",
+        "/etc/csh.logout",
         // Executed on every inbound SSH session.
         "/etc/ssh/sshrc",
     ]
@@ -38,12 +39,24 @@ public struct ShellProfileScanner: PersistenceScanner {
     /// Directories whose contents are auto-sourced.
     private static let userDirectorySuffixes = [".config/fish/conf.d"]
 
-    /// `path_helper` sources these at login-shell start, so a drop-in that
-    /// prepends a writable directory shadows system binaries for every new shell.
+    /// `path_helper` appends the directories listed here to `PATH` at login-shell
+    /// start, after those in `/etc/paths`. A command that exists nowhere earlier is
+    /// then found in them.
     private static let pathHelperDirectories = ["/etc/paths.d", "/etc/manpaths.d"]
+
+    /// The base of every login shell's `PATH`, in order. An entry placed before
+    /// `/usr/bin` shadows system commands.
+    private static let pathsFile = "/etc/paths"
+
+    /// Entries Apple has shipped in `/etc/paths`.
+    private static let stockPathEntries: Set<String> = [
+        "/usr/local/bin", "/System/Cryptexes/App/usr/bin",
+        "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+    ]
 
     public var scanPaths: [String] {
         var paths = Self.systemPaths
+        paths.append(Self.pathsFile)
         paths += Self.pathHelperDirectories
         for (_, home) in PathUtilities.scannableHomeDirectories() {
             paths += Self.userSuffixes.map { (home as NSString).appendingPathComponent($0) }
@@ -56,14 +69,26 @@ public struct ShellProfileScanner: PersistenceScanner {
 
     public init() {}
 
+    private static let evalSubstitution = "Eval with command substitution"
+    private static let evalBacktick = "Eval with backtick substitution"
+
+    /// On its own an `eval "$(tool init)"` is how pyenv, direnv and most version
+    /// managers install themselves: worth reading, but not evidence of an attack.
+    static func riskLevel(for reasons: [String]) -> RiskLevel {
+        if reasons.isEmpty { return .informational }
+        return reasons.allSatisfy { $0 == evalSubstitution || $0 == evalBacktick }
+            ? .medium : .high
+    }
+
     /// Patterns that indicate potentially suspicious content in shell profiles.
     private static let suspiciousPatterns: [(pattern: String, reason: String)] = [
         ("curl.*\\|.*sh", "Downloads and executes remote script"),
         ("wget.*\\|.*sh", "Downloads and executes remote script"),
         ("curl.*\\|.*bash", "Downloads and pipes to bash"),
         ("base64.*(decode|-d\\b)", "Base64 decoding (potential obfuscation)"),
-        ("eval.*\\$\\(", "Eval with command substitution"),
-        ("eval.*`", "Eval with backtick substitution"),
+        ("\\b(eval|(ba|z)?sh\\s+-c)\\b.*\\b(curl|wget)\\b", "Evaluates downloaded code"),
+        ("eval.*\\$\\(", evalSubstitution),
+        ("eval.*`", evalBacktick),
         ("nc\\s+-l", "Netcat listener (potential reverse shell)"),
         ("ncat.*-e", "Ncat with execute (potential reverse shell)"),
         ("/dev/tcp/", "Bash TCP redirection (potential reverse shell)"),
@@ -90,49 +115,218 @@ public struct ShellProfileScanner: PersistenceScanner {
         }
     }()
 
-    /// Walk file content once per pattern using pre-compiled regexes.
-    /// Exposed `internal` for unit tests.
+    /// Reasons a profile's *code* looks suspicious. Comments are ignored, and so are
+    /// the exact `eval` lines that macOS and Homebrew themselves install.
     static func suspiciousReasons(in content: String) -> [String] {
-        let nsContent = content as NSString
-        let range = NSRange(location: 0, length: nsContent.length)
+        let code = strippingComments(content)
+            .components(separatedBy: .newlines)
+            .filter { !isKnownSafeEval($0) }
+            .joined(separator: "\n")
+        let range = NSRange(location: 0, length: (code as NSString).length)
         var reasons: [String] = []
-        for (regex, reason) in compiledPatterns {
-            if regex.firstMatch(in: content, range: range) != nil {
-                reasons.append(reason)
-            }
+        for (regex, reason) in compiledPatterns
+        where !reasons.contains(reason) && regex.firstMatch(in: code, range: range) != nil {
+            reasons.append(reason)
+        }
+        for entry in pathAdditions(in: code) where isUnsafePathEntry(entry) {
+            reasons.append("Adds a world-writable or temporary directory to PATH: \(entry)")
         }
         return reasons
+    }
+
+    // MARK: - Shell text
+
+    /// Remove comments and join continued lines.
+    ///
+    /// Quotes are tracked across the whole file and here-document bodies are left
+    /// alone, so a `#` inside a string never hides the code after it.
+    static func strippingComments(_ content: String) -> String {
+        var output = ""
+        var quote: Character?
+        var wordStart = true
+        var pendingHeredocs: [(delimiter: String, stripTabs: Bool)] = []
+        // `Character` treats "\r\n" as one element, so normalize first.
+        let text = Array(content.replacingOccurrences(of: "\r\n", with: "\n"))
+        var index = 0
+
+        while index < text.count {
+            let character = text[index]
+
+            if character == "\\", quote != "'" {
+                if index + 1 < text.count, text[index + 1] == "\n" {
+                    // Continuation: `curl … \` + `| sh` is one command.
+                    output.append(" ")
+                } else {
+                    output.append(character)
+                    if index + 1 < text.count { output.append(text[index + 1]) }
+                    wordStart = false
+                }
+                index += 2
+                continue
+            }
+
+            if let open = quote {
+                if character == open { quote = nil }
+                output.append(character)
+                index += 1
+                continue
+            }
+
+            switch character {
+            case "'", "\"":
+                quote = character
+                wordStart = false
+            case "#" where wordStart:
+                while index < text.count, text[index] != "\n" { index += 1 }
+                continue
+            case "<" where heredoc(at: index, in: text) != nil:
+                if let found = heredoc(at: index, in: text) {
+                    pendingHeredocs.append((found.delimiter, found.stripTabs))
+                    output += String(text[index..<found.end])
+                    index = found.end
+                    wordStart = false
+                    continue
+                }
+            case "\n":
+                output.append(character)
+                index += 1
+                for pending in pendingHeredocs {
+                    while index < text.count {
+                        let end = text[index...].firstIndex(of: "\n") ?? text.count
+                        let line = String(text[index..<end])
+                        output += line + "\n"
+                        index = min(end + 1, text.count)
+                        let candidate = pending.stripTabs ? String(line.drop { $0 == "\t" }) : line
+                        if candidate == pending.delimiter { break }
+                    }
+                }
+                pendingHeredocs = []
+                wordStart = true
+                continue
+            default:
+                wordStart = character.isWhitespace || ";&|()".contains(character)
+            }
+            output.append(character)
+            index += 1
+        }
+        return output
+    }
+
+    /// Parse `<<WORD`, `<<-WORD` or a quoted form at `start`. `<<<` is a
+    /// here-string, which has no body.
+    private static func heredoc(
+        at start: Int, in text: [Character]
+    ) -> (delimiter: String, stripTabs: Bool, end: Int)? {
+        guard start + 2 < text.count, text[start + 1] == "<", text[start + 2] != "<",
+              start == 0 || text[start - 1] != "<" else { return nil }
+        var index = start + 2
+        let stripTabs = text[index] == "-"
+        if stripTabs { index += 1 }
+        while index < text.count, text[index] == " " || text[index] == "\t" { index += 1 }
+        var delimiter = ""
+        while index < text.count, !text[index].isWhitespace, !";&|()<>".contains(text[index]) {
+            if !"'\"\\".contains(text[index]) { delimiter.append(text[index]) }
+            index += 1
+        }
+        // `$((1 << 4))` is arithmetic, not a here-document.
+        guard let first = delimiter.first, first.isLetter || first == "_" else { return nil }
+        return (delimiter, stripTabs, index)
+    }
+
+    /// The `eval` lines `path_helper` and Homebrew document, matched whole so that
+    /// nothing can be appended to one.
+    private static func isKnownSafeEval(_ line: String) -> Bool {
+        let helper = "/usr/libexec/path_helper( -[sc])?"
+        let brew = "(/opt/homebrew|/usr/local)/bin/brew shellenv( (bash|zsh|sh|csh|tcsh|fish))?"
+        return ["eval `\(helper)`", "eval \"\\$\\(\(helper)\\)\"", "eval \"\\$\\(\(brew)\\)\""]
+            .contains { matchesWholeLine(line, $0) }
+    }
+
+    private static func matchesWholeLine(_ line: String, _ pattern: String) -> Bool {
+        line.range(of: "^\\s*(?:" + pattern + ")\\s*;?\\s*$", options: .regularExpression) != nil
+    }
+
+    // MARK: - PATH
+
+    private static let pathAssignmentRegexes: [NSRegularExpression] = [
+        // PATH=…, with or without export; the value may be quoted.
+        #"(?:^|[\s;&|({])PATH\+?=("[^"\n]*"|'[^'\n]*'|[^\s;&|)]*)"#,
+        // zsh: path=(…), path+=(…)
+        #"(?:^|[\s;&|({])path\+?=\(([^)]*)\)"#,
+        // csh: setenv PATH …, set path = (…)
+        #"\bsetenv\s+PATH\s+([^\n;]+)"#,
+        #"\bset\s+path\s*=\s*\(([^)]*)\)"#,
+        // fish: set -gx PATH …, fish_add_path …
+        #"\bset\s+(?:-\w+\s+)+PATH\s+([^\n;]+)"#,
+        #"\bfish_add_path\s+([^\n;]+)"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.anchorsMatchLines]) }
+
+    /// Absolute directories a profile puts on `PATH`.
+    static func pathAdditions(in code: String) -> [String] {
+        let source = code as NSString
+        var entries: [String] = []
+        for regex in pathAssignmentRegexes {
+            for match in regex.matches(in: code, range: NSRange(location: 0, length: source.length)) {
+                let value = source.substring(with: match.range(at: 1))
+                for piece in value.components(separatedBy: CharacterSet(charactersIn: ": \t\n\"'"))
+                where piece.hasPrefix("/") && !entries.contains(piece) {
+                    entries.append(piece)
+                }
+            }
+        }
+        return entries
+    }
+
+    /// Whether anyone could put a command in this directory. The question is about
+    /// the directory itself, so ask about a file inside it.
+    private static func isUnsafePathEntry(_ directory: String) -> Bool {
+        PathUtilities.isInWorldWritableDirectory(
+            (directory as NSString).appendingPathComponent("command")
+        )
     }
 
     public func scan() async throws -> ScanOutcome {
         var outcome = ScanOutcome()
         var seenCanonicalPaths = Set<String>()
 
-        // `/etc/zshenv` can set ZDOTDIR, which relocates the *entire* zsh user
-        // configuration. Without resolving it, the real `.zshrc` is somewhere else
-        // and the scanner reads files that are not the ones being executed — a
-        // false negative across the whole zsh surface.
-        let zdotdir = Self.resolveZDOTDIR()
-
-        var targets: [(path: String, owner: ItemOwner)] = Self.systemPaths.map { ($0, .system) }
+        var targets: [(path: String, owner: ItemOwner, zdotdir: String?)] =
+            Self.systemPaths.map { ($0, .system, nil) }
 
         for (user, home) in PathUtilities.scannableHomeDirectories() {
-            let configRoot = zdotdir ?? home
+            // ZDOTDIR relocates the zsh configuration. Without resolving it, the
+            // real `.zshrc` is somewhere else and the scanner reads files that are
+            // not the ones being executed.
+            let zsh = Self.resolveZDOTDIR(home: home)
+            if let unresolved = zsh.unresolved {
+                outcome.errors.append(ScanError(
+                    category: category,
+                    message: "ZDOTDIR for \(user) is computed at run time (\(unresolved)), so "
+                        + "the zsh files actually used could not be located",
+                    isPermissionDenied: false,
+                    lostCoverage: true
+                ))
+            }
             for suffix in Self.userSuffixes {
                 // Only the zsh dotfiles honor ZDOTDIR.
-                let base = suffix.hasPrefix(".z") ? configRoot : home
-                targets.append(((base as NSString).appendingPathComponent(suffix), .user(user)))
+                let base: String = {
+                    if suffix == ".zshenv" { return zsh.environmentDirectory }
+                    return suffix.hasPrefix(".z") ? zsh.directory : home
+                }()
+                targets.append((
+                    (base as NSString).appendingPathComponent(suffix), .user(user),
+                    base == home ? nil : base
+                ))
             }
             for directory in Self.userDirectorySuffixes {
                 let full = (home as NSString).appendingPathComponent(directory)
                 let (files, errors) = entries(in: full)
                 outcome.errors += errors
-                targets += files.map { ($0, .user(user)) }
+                targets += files.map { ($0, .user(user), nil) }
             }
         }
 
-        for (path, owner) in targets {
-            guard PathUtilities.exists(path) else { continue }
+        for (path, owner, zdotdir) in targets {
+            guard PathStatus.of(path) != .absent else { continue }
 
             // Resolve symlinks and normalize so the same underlying file is
             // never reported twice (e.g. /etc/zshrc -> /private/etc/zshrc).
@@ -140,12 +334,12 @@ public struct ShellProfileScanner: PersistenceScanner {
             guard seenCanonicalPaths.insert(canonicalPath).inserted else { continue }
 
             let filename = (path as NSString).lastPathComponent
-            let isSystem = path.hasPrefix("/etc") || path.hasPrefix("/private/etc")
+            let isSystem = path.hasPrefix("/etc/") || path.hasPrefix("/private/etc/")
 
             // Size is checked before reading rather than after loading the file.
             let byteSize = SafeRead.size(atPath: path)
 
-            let content: String?
+            let content: String
             do {
                 content = try SafeRead.text(atPath: path, maxBytes: 2 * 1024 * 1024)
             } catch {
@@ -153,27 +347,18 @@ public struct ShellProfileScanner: PersistenceScanner {
                 continue
             }
 
-            var riskReasons: [String] = []
-            var riskLevel: RiskLevel = .informational
+            var riskReasons = Self.suspiciousReasons(in: content)
+            var riskLevel = Self.riskLevel(for: riskReasons)
 
-            if let content {
-                riskReasons = Self.suspiciousReasons(in: content)
-                if !riskReasons.isEmpty { riskLevel = .high }
+            // Suspicious content vetoes stock classification. Previously the
+            // stock check ran *first* and `continue`d on a match, so a
+            // `~/.zshrc` whose only line was `source ~/.payload` was never
+            // even turned into an item.
+            if riskReasons.isEmpty, isSystem, Self.isStockProfile(content) { continue }
 
-                // Suspicious content vetoes stock classification. Previously the
-                // stock check ran *first* and `continue`d on a match, so a
-                // `~/.zshrc` whose only line was `source ~/.payload` was never
-                // even turned into an item.
-                if riskReasons.isEmpty,
-                   isSystem,
-                   Self.isStockProfile(content) {
-                    continue
-                }
-
-                if let byteSize, byteSize > 50_000 {
-                    riskReasons.append("Unusually large shell profile (\(byteSize) bytes)")
-                    if riskLevel < .medium { riskLevel = .medium }
-                }
+            if let byteSize, byteSize > 50_000 {
+                riskReasons.append("Unusually large shell profile (\(byteSize) bytes)")
+                riskLevel = max(riskLevel, .medium)
             }
 
             let displayName = isSystem ? "\(filename) (system)" : filename
@@ -210,66 +395,170 @@ public struct ShellProfileScanner: PersistenceScanner {
             ))
         }
 
-        // path_helper drop-ins.
-        for directory in Self.pathHelperDirectories {
-            let (files, errors) = entries(in: directory)
-            outcome.errors += errors
-            for file in files {
-                let content = (try? SafeRead.text(atPath: file, maxBytes: 64 * 1024)) ?? ""
-                let paths = content.components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-
-                var reasons: [String] = []
-                var level: RiskLevel = .informational
-                for entry in paths where PathUtilities.isInWorldWritableDirectory(entry)
-                    || (PathUtilities.isWritableByNonRoot(entry) && !PathUtilities.isAppleOwnedPath(entry)) {
-                    reasons.append("Prepends a user-writable directory to PATH: \(entry)")
-                    level = .high
-                }
-
-                outcome.items.append(PersistenceItem(
-                    category: category,
-                    name: "\((directory as NSString).lastPathComponent)/"
-                        + (file as NSString).lastPathComponent,
-                    configPath: file,
-                    isEnabled: true,
-                    runContext: .login,
-                    owner: .system,
-                    riskLevel: level,
-                    riskReasons: reasons,
-                    timestamps: PathUtilities.timestamps(for: file),
-                    rawMetadata: [
-                        "Type": .string("path_helper drop-in"),
-                        "Entries": .array(paths.map { .string($0) }),
-                    ]
-                ))
-            }
-        }
-
+        scanPathHelperFiles(into: &outcome)
         return outcome
     }
 
-    /// Read ZDOTDIR out of the system zshenv, which runs before any user file.
-    static func resolveZDOTDIR() -> String? {
-        for candidate in ["/etc/zshenv", "/etc/zprofile"] {
-            guard let content = try? SafeRead.text(atPath: candidate, maxBytes: 256 * 1024)
-            else { continue }
-            for line in content.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.hasPrefix("#") else { continue }
-                guard let range = trimmed.range(of: "ZDOTDIR=") else { continue }
-                var value = String(trimmed[range.upperBound...])
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
-                if let space = value.firstIndex(where: { $0 == " " || $0 == ";" }) {
-                    value = String(value[value.startIndex..<space])
-                }
-                value = value.replacingOccurrences(of: "$HOME", with: PathUtilities.homeDirectory)
-                value = PathUtilities.expandTilde(value)
-                if !value.isEmpty, PathUtilities.isDirectory(value) { return value }
+    /// `/etc/paths` and the `paths.d` / `manpaths.d` drop-ins.
+    private func scanPathHelperFiles(into outcome: inout ScanOutcome) {
+        var files: [String] = PathStatus.of(Self.pathsFile) == .absent ? [] : [Self.pathsFile]
+        for directory in Self.pathHelperDirectories {
+            let (dropIns, errors) = entries(in: directory)
+            outcome.errors += errors
+            files += dropIns
+        }
+
+        for file in files {
+            let content: String
+            do {
+                content = try SafeRead.text(atPath: file, maxBytes: 64 * 1024)
+            } catch {
+                outcome.errors.append(scanError(error, path: file))
+                continue
+            }
+            let isBase = file == Self.pathsFile
+            let paths = Self.pathHelperEntries(content)
+            // An untouched `/etc/paths` is not worth a row, like a stock profile.
+            if isBase, paths.allSatisfy(Self.stockPathEntries.contains) { continue }
+
+            let finding = Self.assessPathHelperEntries(paths, isBase: isBase)
+            let directory = ((file as NSString).deletingLastPathComponent as NSString)
+                .lastPathComponent
+            outcome.items.append(PersistenceItem(
+                category: category,
+                name: "\(directory)/\((file as NSString).lastPathComponent)",
+                configPath: file,
+                isEnabled: true,
+                runContext: .login,
+                owner: .system,
+                riskLevel: finding.level,
+                riskReasons: finding.reasons,
+                timestamps: PathUtilities.timestamps(for: file),
+                rawMetadata: [
+                    "Type": .string(isBase ? "path_helper base list" : "path_helper drop-in"),
+                    "Entries": .array(paths.map { .string($0) }),
+                ]
+            ))
+        }
+    }
+
+    static func pathHelperEntries(_ content: String) -> [String] {
+        content.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Judge the directories a path_helper file contributes.
+    ///
+    /// - Parameter isWritable: whether a non-root account can write the directory.
+    static func assessPathHelperEntries(
+        _ paths: [String],
+        isBase: Bool,
+        isWritable: (String) -> Bool = {
+            PathUtilities.isWritableByNonRoot($0) && !PathUtilities.isAppleOwnedPath($0)
+        }
+    ) -> (level: RiskLevel, reasons: [String]) {
+        var level = RiskLevel.informational
+        var reasons: [String] = []
+        let firstSystem = paths.firstIndex(of: "/usr/bin")
+
+        for (index, entry) in paths.enumerated() {
+            // `/usr/local/bin` is commonly user-writable, and Apple lists it itself.
+            if isBase, stockPathEntries.contains(entry) { continue }
+            let isUnsafe = isUnsafePathEntry(entry)
+            guard isUnsafe || isWritable(entry) else { continue }
+
+            if isBase, let firstSystem, index < firstSystem {
+                reasons.append(
+                    "Puts a user-writable directory ahead of the system directories in PATH, "
+                        + "so it can replace system commands: \(entry)"
+                )
+                level = .high
+            } else {
+                reasons.append("Appends a user-writable directory to PATH: \(entry)")
+                level = max(level, isUnsafe ? .high : .medium)
             }
         }
-        return nil
+        return (level, reasons)
+    }
+
+    // MARK: - ZDOTDIR
+
+    struct ZshLocation: Equatable {
+        /// Where `.zshenv` is read from. Only `/etc/zshenv` can move it.
+        var environmentDirectory: String
+        /// Where `.zprofile`, `.zshrc`, `.zlogin` and `.zlogout` are read from.
+        var directory: String
+        /// The assigned text, when it depends on something evaluated at run time.
+        var unresolved: String?
+    }
+
+    /// Follow zsh's own order for one user: `/etc/zshenv`, then that user's
+    /// `.zshenv`, then `/etc/zprofile`.
+    static func resolveZDOTDIR(
+        home: String,
+        systemEnvironment: String = "/etc/zshenv",
+        systemProfile: String = "/etc/zprofile"
+    ) -> ZshLocation {
+        var location = ZshLocation(environmentDirectory: home, directory: home, unresolved: nil)
+
+        func apply(_ file: String) {
+            // Unreadable files are reported when they are scanned as targets.
+            guard let content = try? SafeRead.text(atPath: file, maxBytes: 2 * 1024 * 1024),
+                  let assigned = assignedZDOTDIR(in: content) else { return }
+            if let directory = expandZDOTDIR(assigned, home: home) {
+                location.directory = directory
+                location.unresolved = nil
+            } else {
+                location.unresolved = assigned
+            }
+        }
+
+        apply(systemEnvironment)
+        location.environmentDirectory = location.directory
+        apply((location.directory as NSString).appendingPathComponent(".zshenv"))
+        apply(systemProfile)
+        return location
+    }
+
+    /// The last value assigned to `ZDOTDIR`, unquoted but not expanded.
+    static func assignedZDOTDIR(in content: String) -> String? {
+        let code = strippingComments(content)
+        let pattern = #"(?:^|[\s;&|({])ZDOTDIR=("[^"\n]*"|'[^'\n]*'|[^\s;&|)]*)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines),
+              let match = regex.matches(
+                  in: code, range: NSRange(location: 0, length: (code as NSString).length)
+              ).last else { return nil }
+        let value = (code as NSString).substring(with: match.range(at: 1))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        return value.isEmpty ? nil : value
+    }
+
+    /// Expand the forms found in practice, against *this user's* home. Returns nil
+    /// when the value depends on anything else.
+    static func expandZDOTDIR(_ value: String, home: String) -> String? {
+        var result = value
+        let configHome = (home as NSString).appendingPathComponent(".config")
+        // `${XDG_CONFIG_HOME:-…}` and friends: use the fallback.
+        if let regex = try? NSRegularExpression(pattern: #"\$\{\w+:?-([^{}]*)\}"#) {
+            result = regex.stringByReplacingMatches(
+                in: result, range: NSRange(location: 0, length: (result as NSString).length),
+                withTemplate: "$1"
+            )
+        }
+        for (name, replacement) in [("HOME", home), ("XDG_CONFIG_HOME", configHome)] {
+            result = result
+                .replacingOccurrences(of: "${\(name)}", with: replacement)
+                .replacingOccurrences(
+                    of: "\\$\(name)(?![A-Za-z0-9_])",
+                    with: NSRegularExpression.escapedTemplate(for: replacement),
+                    options: .regularExpression
+                )
+        }
+        if result == "~" || result.hasPrefix("~/") { result = home + result.dropFirst() }
+        guard result.hasPrefix("/"), !result.contains("$"), !result.contains("`") else { return nil }
+        while result.count > 1, result.hasSuffix("/") { result.removeLast() }
+        return result
     }
 
     // MARK: - Stock Profile Detection
@@ -282,63 +571,70 @@ public struct ShellProfileScanner: PersistenceScanner {
     /// `typeset -x EVIL=1` and even `find / -exec curl …` (the bare `fi` pattern
     /// matches `find`) all classified as stock and were dropped without analysis.
     static func isStockProfile(_ content: String) -> Bool {
-        let lines = content.components(separatedBy: .newlines)
-
-        for line in lines {
+        strippingComments(content).components(separatedBy: .newlines).allSatisfy { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            if Self.isKnownDefaultLine(trimmed) { continue }
-            return false
+            return trimmed.isEmpty || isKnownDefaultLine(trimmed)
         }
-
-        return true
     }
 
-    /// Matches individual lines that appear in the stock macOS
-    /// `/etc/zshrc`, `/etc/bashrc`, `/etc/profile`, and `/etc/zprofile`.
-    ///
-    /// Every pattern is anchored at both ends. The previous version anchored only
-    /// the start, so generic fragments such as `fi`, `else`, `source ` and
-    /// `typeset ` matched arbitrary attacker-supplied lines that merely began the
-    /// same way.
-    static func isKnownDefaultLine(_ line: String) -> Bool {
-        let stockPatterns: [String] = [
-            // /etc/profile
-            "if \\[ -x /usr/libexec/path_helper \\][;\\s]*(then)?",
-            "eval `/usr/libexec/path_helper[^`]*`",
-            "eval \"\\$\\(/usr/libexec/path_helper[^\"]*\\)\"",
-            "if \\[ \"\\$\\{BASH-no\\}\" != \"no\" \\][;\\s]*(then)?",
-            "\\[ -r /etc/bashrc \\] && \\. /etc/bashrc",
-            // /etc/bashrc
-            "if \\[ -z \"\\$PS1\" \\][;\\s]*(then)?",
-            "PS1=.*",
-            "shopt -s checkwinsize",
-            "\\[ -r \"/etc/bashrc_\\$TERM_PROGRAM\" \\] && \\. \"/etc/bashrc_\\$TERM_PROGRAM\"",
-            // /etc/zshrc & /etc/zprofile
-            "setopt [A-Za-z_ ]+",
-            "unsetopt [A-Za-z_ ]+",
-            "disable log",
-            "HISTFILE=[^;|&`$]*",
-            "HISTSIZE=[0-9]*",
-            "SAVEHIST=[0-9]*",
-            "bindkey [^;|&`$]*",
-            "autoload -Uz? [A-Za-z_ -]+",
-            "zstyle [^;|&`$]*",
-            // Structural keywords, exact-match only.
-            "fi", "else", "then", "done", "esac", "return", "elif", "\\}", "\\{",
-            "\\[ -r \"/etc/zshrc_\\$TERM_PROGRAM\" \\] && \\. \"/etc/zshrc_\\$TERM_PROGRAM\"",
-            "if \\[ -z \"\\$LANG\" \\][;\\s]*(then)?",
-            "export LANG=[A-Za-z0-9_.-]*",
-            "export PATH=[A-Za-z0-9_:/.${}\"-]*",
-        ]
+    /// Lines Apple ships verbatim in the `/etc` profiles, macOS 14 to 27.
+    private static let stockLines: Set<String> = [
+        // Structure
+        "fi", "else", "then", "done", "esac", "return", "endif", "}", "{",
+        // /etc/profile and /etc/zprofile
+        "if [ -x /usr/libexec/path_helper ]; then",
+        #"if [ "${BASH-no}" != "no" ]; then"#,
+        "[ -r /etc/bashrc ] && . /etc/bashrc",
+        #"if [ -z "$LANG" ]; then"#,
+        // /etc/bashrc
+        #"if [ -z "$PS1" ]; then"#,
+        "shopt -s checkwinsize",
+        #"[ -r "/etc/bashrc_$TERM_PROGRAM" ] && . "/etc/bashrc_$TERM_PROGRAM""#,
+        // /etc/zshrc
+        #"if [[ ! -x /usr/bin/locale ]] || [[ "$(locale LC_CTYPE)" == "UTF-8" ]]; then"#,
+        "disable log",
+        "HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history",
+        "if [[ -r ${ZDOTDIR:-$HOME}/.zkbd/${TERM}-${VENDOR} ]] ; then",
+        "source ${ZDOTDIR:-$HOME}/.zkbd/${TERM}-${VENDOR}",
+        "typeset -g -A key",
+        #"[ -r "/etc/zshrc_$TERM_PROGRAM" ] && . "/etc/zshrc_$TERM_PROGRAM""#,
+        // /etc/csh.cshrc and /etc/csh.login
+        "if ($?prompt) then",
+        "if ($?tcsh) then",
+        #"set promptchars = "%#""#,
+        #"set prompt = "[%m:%c3] %n%# ""#,
+        #"set prompt = "[%m:%c3] `id -nu`%# ""#,
+        "if ( -x /usr/libexec/path_helper ) then",
+    ]
 
-        for pattern in stockPatterns {
-            // Anchored at both ends: the whole line must be stock boilerplate.
-            if line.range(of: "^\\s*" + pattern + "\\s*;?\\s*$",
-                          options: .regularExpression) != nil {
-                return true
-            }
-        }
-        return false
+    /// Harmless settings whose values vary. None can hold a command separator, a
+    /// substitution or a second statement.
+    private static let stockPatterns: [String] = [
+        #"PS1=(?:'[^'`;&|()<>]*'|"[^"`;&|()<>]*"|[^\s"'`;&|()<>]*)"#,
+        #"(?:un)?setopt [A-Za-z_ ]+"#,
+        #"(?:HISTSIZE|SAVEHIST)=[0-9]*"#,
+        #"export LANG=[A-Za-z0-9_.-]*"#,
+        #"autoload -Uz? [A-Za-z_ -]+"#,
+        #"bindkey -[ev]"#,
+        #"\[\[ -n "\$terminfo\[[a-z0-9]+\]" \]\] && key\[[A-Za-z0-9]+\]=\$terminfo\[[a-z0-9]+\]"#,
+        #"\[\[ -n \$\{key\[[A-Za-z0-9]+\]\} \]\] && bindkey "\$\{key\[[A-Za-z0-9]+\]\}" [a-z-]+"#,
+    ]
+
+    /// Whether a line is stock boilerplate.
+    ///
+    /// The whole line has to match. Patterns that anchored only the start, or that
+    /// ended in `.*`, accepted `PS1=x; /tmp/evil &`.
+    static func isKnownDefaultLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if stockLines.contains(trimmed) || isKnownSafeEval(trimmed) { return true }
+        if stockPatterns.contains(where: { matchesWholeLine(trimmed, $0) }) { return true }
+
+        // A PATH assignment is stock only if it adds nothing but system directories.
+        guard matchesWholeLine(trimmed, #"(?:export )?PATH="?[A-Za-z0-9_:/.${}-]*"?"#),
+              let equals = trimmed.firstIndex(of: "=") else { return false }
+        return trimmed[trimmed.index(after: equals)...]
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"; "))
+            .components(separatedBy: ":")
+            .allSatisfy { stockPathEntries.contains($0) || $0 == "$PATH" || $0 == "${PATH}" }
     }
 }

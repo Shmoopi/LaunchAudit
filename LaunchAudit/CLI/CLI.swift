@@ -11,7 +11,7 @@ enum CLICommand {
     case help(subcommand: String?)
 }
 
-enum OutputFormat: String {
+enum OutputFormat: String, CaseIterable {
     case table, json, csv, html
 
     static func fromExtension(_ path: String) -> OutputFormat? {
@@ -66,10 +66,12 @@ struct CLIConfig {
 
 // MARK: - Argument Parsing
 
-enum CLIError: Error {
+enum CLIError: Error, Equatable {
     case unknownCommand(String)
     case unknownOption(String)
     case missingValue(String)
+    case missingArgument(String)
+    case unexpectedValue(String)
     case invalidValue(option: String, value: String, expected: String)
     case fileNotFound(String)
     case exportError(String)
@@ -82,6 +84,10 @@ enum CLIError: Error {
             return "unknown option '\(opt)'"
         case .missingValue(let opt):
             return "option '\(opt)' requires a value"
+        case .missingArgument(let what):
+            return "missing argument: \(what)"
+        case .unexpectedValue(let opt):
+            return "option '\(opt)' does not take a value"
         case .invalidValue(let opt, let val, let expected):
             return "invalid value '\(val)' for '\(opt)' (expected: \(expected))"
         case .fileNotFound(let path):
@@ -105,6 +111,9 @@ enum CLIParser {
         let args = Array(argv.dropFirst()) // drop executable name
         var config = CLIConfig()
         var index = 0
+        var isExport = false
+        var exportInput: String?
+        var explicitFormat: OutputFormat?
 
         // Handle bare --help / -h / --version / -v before command parsing
         if let first = args.first {
@@ -132,11 +141,11 @@ enum CLIParser {
                 config.command = .groups
                 index = 1
             case "export":
-                guard args.count > 1 else {
-                    throw CLIError.missingValue("export <input.json>")
-                }
-                config.command = .export(inputPath: args[1])
-                index = 2
+                isExport = true
+                // A saved report is converted as it is. Hiding Apple items is a
+                // default for scans; here it has to be asked for.
+                config.hideApple = false
+                index = 1
             case "version":
                 config.command = .version
                 return config
@@ -151,13 +160,38 @@ enum CLIParser {
 
         // Parse options
         while index < args.count {
-            let arg = args[index]
+            // `--option=value`
+            var arg = args[index]
+            var inlineValue: String?
+            if arg.hasPrefix("--"), let equals = arg.firstIndex(of: "=") {
+                inlineValue = String(arg[arg.index(after: equals)...])
+                arg = String(arg[..<equals])
+            }
+
+            func value() throws -> String {
+                if let inline = inlineValue {
+                    inlineValue = nil
+                    guard !inline.isEmpty else { throw CLIError.missingValue(arg) }
+                    return inline
+                }
+                return try requireValue(args: args, index: &index, option: arg)
+            }
+            func riskLevel() throws -> RiskLevel {
+                let val = try value()
+                guard let level = RiskLevel(rawValue: val.lowercased()) else {
+                    throw CLIError.invalidValue(
+                        option: arg, value: val,
+                        expected: "informational, low, medium, high, critical"
+                    )
+                }
+                return level
+            }
 
             switch arg {
             case "--help", "-h":
                 let sub: String?
-                if case .scan = config.command { sub = "scan" }
-                else if case .export = config.command { sub = "export" }
+                if isExport { sub = "export" }
+                else if case .scan = config.command { sub = "scan" }
                 else if case .categories = config.command { sub = "categories" }
                 else { sub = nil }
                 config.command = .help(subcommand: sub)
@@ -168,41 +202,28 @@ enum CLIParser {
                 return config
 
             case "--format", "-f":
-                let val = try requireValue(args: args, index: &index, option: arg)
+                let val = try value()
                 guard let fmt = OutputFormat(rawValue: val.lowercased()) else {
                     throw CLIError.invalidValue(
                         option: arg, value: val,
                         expected: "table, json, csv, html"
                     )
                 }
-                config.format = fmt
+                explicitFormat = fmt
 
             case "--output", "-o":
-                let val = try requireValue(args: args, index: &index, option: arg)
-                config.outputPath = val
-                // Auto-detect format from extension if not explicitly set
-                if let detected = OutputFormat.fromExtension(val),
-                   !args.contains("--format"), !args.contains("-f") {
-                    config.format = detected
-                }
+                config.outputPath = try value()
 
             case "--category":
-                let val = try requireValue(args: args, index: &index, option: arg)
+                let val = try value()
                 config.categoryFilters.append(val)
 
             case "--group":
-                let val = try requireValue(args: args, index: &index, option: arg)
+                let val = try value()
                 config.groupFilters.append(val)
 
             case "--min-risk":
-                let val = try requireValue(args: args, index: &index, option: arg)
-                guard let level = RiskLevel(rawValue: val.lowercased()) else {
-                    throw CLIError.invalidValue(
-                        option: arg, value: val,
-                        expected: "informational, low, medium, high, critical"
-                    )
-                }
-                config.minRisk = level
+                config.minRisk = try riskLevel()
 
             case "--show-apple":
                 config.hideApple = false
@@ -217,7 +238,7 @@ enum CLIParser {
                 config.thirdPartyOnly = true
 
             case "--search", "-s":
-                let val = try requireValue(args: args, index: &index, option: arg)
+                let val = try value()
                 config.searchQuery = val
 
             case "--no-progress":
@@ -234,28 +255,57 @@ enum CLIParser {
                 config.verbose = true
 
             case "--fail-on":
-                let val = try requireValue(args: args, index: &index, option: arg)
-                guard let level = RiskLevel(rawValue: val.lowercased()) else {
-                    throw CLIError.invalidValue(
-                        option: arg, value: val,
-                        expected: "informational, low, medium, high, critical"
-                    )
-                }
-                config.failOn = level
+                config.failOn = try riskLevel()
+
+            case _ where isExport && exportInput == nil && !arg.hasPrefix("-"):
+                exportInput = arg
 
             default:
                 throw CLIError.unknownOption(arg)
             }
 
+            // `--quiet=yes`: the flag consumed nothing, so say so.
+            if inlineValue != nil { throw CLIError.unexpectedValue(arg) }
             index += 1
         }
 
+        if isExport {
+            guard let exportInput else {
+                throw CLIError.missingArgument("export <input.json>")
+            }
+            config.command = .export(inputPath: exportInput)
+        }
+        config.format = try resolveFormat(
+            explicit: explicitFormat, outputPath: config.outputPath
+        )
         return config
+    }
+
+    /// `--format` wins; otherwise the output file's extension decides.
+    ///
+    /// An extension we cannot produce is an error: `-o report.xlsx` used to write a
+    /// text table into the file and report success.
+    private static func resolveFormat(
+        explicit: OutputFormat?, outputPath: String?
+    ) throws -> OutputFormat {
+        if let explicit { return explicit }
+        guard let outputPath,
+              case .file(let path) = OutputDestination(path: outputPath),
+              !(path as NSString).pathExtension.isEmpty else { return .table }
+        guard let detected = OutputFormat.fromExtension(path) else {
+            throw CLIError.invalidValue(
+                option: "--output", value: outputPath,
+                expected: "a .json, .csv, .html or .txt file, or an explicit --format"
+            )
+        }
+        return detected
     }
 
     private static func requireValue(args: [String], index: inout Int, option: String) throws -> String {
         index += 1
-        guard index < args.count else {
+        // `-o --quiet` used to write a file called `--quiet`. A lone `-` is a value
+        // (standard output), and `--search=-x` still allows one that starts with `-`.
+        guard index < args.count, args[index] == "-" || !args[index].hasPrefix("-") else {
             throw CLIError.missingValue(option)
         }
         return args[index]
@@ -277,11 +327,11 @@ enum CLIRunner {
         case .scan:
             return try await executeScan(config)
         case .categories:
-            executeCategories(config)
+            try executeCategories(config)
         case .groups:
             executeGroups()
         case .export(let inputPath):
-            try executeExport(inputPath: inputPath, config: config)
+            return try executeExport(inputPath: inputPath, config: config)
         case .version:
             Terminal.printVersion()
         case .help(let sub):
@@ -301,7 +351,7 @@ enum CLIRunner {
 
         // Show banner for table output
         if config.format == .table && !config.quiet {
-            Terminal.writeErr("LaunchAudit v\(Terminal.appVersion) -- macOS Persistence Auditor")
+            Terminal.writeErr("LaunchAudit v\(ToolVersion.current) -- macOS Persistence Auditor")
             if !isRunningAsRoot {
                 Terminal.writeErr("")
                 Terminal.warning("not running as root -- some system locations may be inaccessible")
@@ -315,58 +365,102 @@ enum CLIRunner {
         let options = ScanOptions.headless(categories: allowedCategories)
 
         let coordinator = await ScanCoordinator()
-        let result: ScanResult
+        let scan = Task { @MainActor in
+            await coordinator.performFullScan(options: options)
+        }
+        // Ctrl-C stops the scan instead of the process, so what was found so far is
+        // still reported. Pressing it again leaves at once.
+        let interrupts = InterruptHandler { scan.cancel() }
+        defer { interrupts.stop() }
 
         if config.noProgress {
             if !config.quiet && config.format == .table {
                 Terminal.writeErr("Scanning...")
             }
-            result = await coordinator.performFullScan(options: options)
-        } else {
-            // Progress goes to stderr, so it is shown for every output format —
-            // a 30-second JSON scan used to look like a hang.
-            result = await runScanWithProgress(coordinator, options: options)
+        }
+        // Progress goes to stderr, so it is shown for every output format — a
+        // 30-second JSON scan used to look like a hang.
+        let result = config.noProgress
+            ? await scan.value
+            : await showProgress(of: scan, in: coordinator)
+
+        let status = try report(result, config: config, allowedCategories: allowedCategories)
+        // Interrupted after the last scanner finished: the result is complete.
+        return result.isPartial ? interruptedStatus : status
+    }
+
+    /// 128 + SIGINT, what a shell reports for a program stopped by Ctrl-C.
+    static let interruptedStatus: Int32 = 130
+
+    /// Filter, print or write, and compute the exit status. Shared by `scan` and
+    /// `export` so that both honor every option.
+    static func report(
+        _ result: ScanResult,
+        config: CLIConfig,
+        allowedCategories: Set<PersistenceCategory>?
+    ) throws -> Int32 {
+        let scoped = scopeResult(result, config: config, allowedCategories: allowedCategories)
+        let shown = filterResult(scoped, config: config)
+
+        try outputResult(shown, config: config)
+
+        if config.unsignedOnly, !config.quiet, !scoped.unverifiedItems.isEmpty {
+            Terminal.warning("--unsigned-only leaves out \(scoped.unverifiedItems.count) item(s) "
+                             + "that have no signature to check or could not be checked")
         }
 
-        // Filter results
-        let filteredResult = filterResult(
-            result, config: config, allowedCategories: allowedCategories
+        let status = exitCode(
+            for: scoped, config: config, allowedCategories: allowedCategories
         )
-
-        // Output results
-        try outputResult(filteredResult, originalResult: result, config: config)
-
-        return exitCode(for: filteredResult, config: config)
+        if status == 2, let threshold = config.failOn {
+            let hidden = scoped.items.filter { $0.riskLevel >= threshold }.count
+                - shown.items.filter { $0.riskLevel >= threshold }.count
+            if hidden > 0 {
+                Terminal.warning("\(hidden) item(s) at or above '\(threshold.rawValue)' are "
+                                 + "not shown because of display filters")
+            }
+        }
+        return status
     }
 
     /// Exit status contract:
-    ///   0 — scan completed and nothing met `--fail-on`
+    ///   0 — completed; without `--fail-on` this is the only success status
     ///   1 — usage or I/O error (raised as a thrown `CLIError`)
-    ///   2 — findings met or exceeded `--fail-on`
-    ///   3 — the scan could not see everything it needed to (only with `--fail-on`)
-    private static func exitCode(for result: ScanResult, config: CLIConfig) -> Int32 {
+    ///   2 — an item in scope met or exceeded `--fail-on`
+    ///   3 — nothing met `--fail-on`, but part of the scope was not scanned
+    /// 130 — the scan was interrupted with Ctrl-C (`interruptedStatus`); it overrides
+    ///       the others, since a gate that was stopped did not run
+    ///
+    /// `scoped` is the output of `scopeResult`, not of `filterResult`: options that
+    /// only change what is displayed (`--min-risk`, `--search`, `--unsigned-only`,
+    /// `--third-party`) must not be able to turn a failing gate into a pass.
+    static func exitCode(
+        for scoped: ScanResult,
+        config: CLIConfig,
+        allowedCategories: Set<PersistenceCategory>? = nil
+    ) -> Int32 {
         guard let threshold = config.failOn else { return 0 }
-        if result.items.contains(where: { $0.riskLevel >= threshold }) { return 2 }
+        if scoped.items.contains(where: { $0.riskLevel >= threshold }) { return 2 }
         // A clean result from a blind scan is not a pass.
-        if !result.errors.filter(\.isPermissionDenied).isEmpty { return 3 }
+        if scoped.isPartial || !scoped.coverageErrors.isEmpty { return 3 }
+        // `export --category x` on a report that never covered x.
+        if let allowed = allowedCategories, !allowed.isSubset(of: scoped.scannedCategories) {
+            return 3
+        }
         return 0
     }
 
-    private static func runScanWithProgress(
-        _ coordinator: ScanCoordinator,
-        options: ScanOptions
+    @MainActor
+    private static func showProgress(
+        of scanTask: Task<ScanResult, Never>, in coordinator: ScanCoordinator
     ) async -> ScanResult {
-        let scanTask = Task { @MainActor in
-            await coordinator.performFullScan(options: options)
-        }
-
         // Render progress until the scan task finishes. Keyed off the task rather
         // than off `phase == .complete`, so a scan that fails to reach the
         // terminal phase cannot spin here forever.
         let reporter = Task {
             var lastText = ""
             while !Task.isCancelled {
-                let prog = await coordinator.progress
+                let prog = coordinator.progress
                 let text = prog.statusText
                 if text != lastText {
                     Terminal.progress(text)
@@ -382,7 +476,7 @@ enum CLIRunner {
         return result
     }
 
-    private static func resolveCategories(_ config: CLIConfig) throws -> Set<PersistenceCategory>? {
+    static func resolveCategories(_ config: CLIConfig) throws -> Set<PersistenceCategory>? {
         var allowed = Set<PersistenceCategory>()
 
         // Resolve --category flags
@@ -411,44 +505,45 @@ enum CLIRunner {
 
         // Resolve --group flags
         for groupName in config.groupFilters {
-            if let group = CategoryGroup(rawValue: groupName) {
-                allowed.formUnion(group.categories)
-            } else if let group = CategoryGroup.allCases.first(where: {
-                let raw = $0.rawValue.lowercased()
-                let needle = groupName.lowercased()
-                // "Deprecated / Legacy" should also match "deprecated/legacy".
-                return raw == needle
-                    || raw.replacingOccurrences(of: " ", with: "") ==
-                        needle.replacingOccurrences(of: " ", with: "")
-            }) {
-                allowed.formUnion(group.categories)
-            } else {
-                throw CLIError.invalidValue(
-                    option: "--group", value: groupName,
-                    expected: "a valid group name (use 'launchaudit groups' to list)"
-                )
-            }
+            allowed.formUnion(try resolveGroup(groupName).categories)
         }
 
         return allowed.isEmpty ? nil : allowed
     }
 
-    private static func filterResult(
+    static func resolveGroup(_ name: String) throws -> CategoryGroup {
+        // Ignores case and spaces: "deprecated/legacy" matches "Deprecated / Legacy".
+        func key(_ text: String) -> String {
+            text.lowercased().replacingOccurrences(of: " ", with: "")
+        }
+        guard let group = CategoryGroup.allCases.first(where: {
+            key($0.rawValue) == key(name)
+        }) else {
+            throw CLIError.invalidValue(
+                option: "--group", value: name,
+                expected: CategoryGroup.allCases.map(\.rawValue).joined(separator: ", ")
+            )
+        }
+        return group
+    }
+
+    /// Narrow a result to what the user asked to have *assessed*: the selected
+    /// categories, minus verified Apple software unless `--show-apple`. This is what
+    /// `--fail-on` judges.
+    static func scopeResult(
         _ result: ScanResult,
         config: CLIConfig,
         allowedCategories: Set<PersistenceCategory>?
     ) -> ScanResult {
         var items = result.items
+        var errors = result.errors
+        var scanned = result.scannedCategories
 
-        // Category filter (applied post-scan since scanners run on all categories)
         if let allowed = allowedCategories {
             items = items.filter { allowed.contains($0.category) }
-        }
-
-        // Minimum risk first, so an explicit risk floor is never silently
-        // overridden by the Apple filter below.
-        if let minRisk = config.minRisk {
-            items = items.filter { $0.riskLevel >= minRisk }
+            // Keep errors that are not attributable to any category.
+            errors = errors.filter { $0.category.map(allowed.contains) ?? true }
+            scanned = scanned.intersection(allowed)
         }
 
         // Hide Apple-signed system noise — but never hide a high or critical
@@ -458,9 +553,36 @@ enum CLIRunner {
             items = items.filter { !$0.isVerifiedAppleSoftware || $0.riskLevel >= .high }
         }
 
-        // Unsigned only
+        return ScanResult(
+            schemaVersion: result.schemaVersion,
+            toolVersion: result.toolVersion,
+            scanDate: result.scanDate,
+            hostname: result.hostname,
+            osVersion: result.osVersion,
+            items: items,
+            errors: errors,
+            scanDuration: result.scanDuration,
+            ranAsRoot: result.ranAsRoot,
+            scannedCategories: scanned,
+            hadAuthoritativeLaunchdState: result.hadAuthoritativeLaunchdState,
+            appliedFilters: result.appliedFilters,
+            isPartial: result.isPartial
+        )
+    }
+
+    /// Apply the display-only filters to a scoped result and record every filter.
+    static func filterResult(_ scoped: ScanResult, config: CLIConfig) -> ScanResult {
+        var items = scoped.items
+
+        if let minRisk = config.minRisk {
+            items = items.filter { $0.riskLevel >= minRisk }
+        }
+
+        // No valid signature. "Could not be checked" is a different fact.
         if config.unsignedOnly {
-            items = items.filter { $0.signingInfo?.isSigned != true }
+            items = items.filter {
+                $0.signatureSummary == .unsigned || $0.signatureSummary.isFailedSignature
+            }
         }
 
         // Third-party only
@@ -479,174 +601,59 @@ enum CLIRunner {
             }
         }
 
-        // Keep errors that are not attributable to a category, plus those for the
-        // categories still in scope.
-        var errors = result.errors
-        if let allowed = allowedCategories {
-            errors = errors.filter { error in
-                guard let category = error.category else { return true }
-                return allowed.contains(category)
-            }
-        }
-
         // `filtered(items:describedBy:)` preserves toolVersion, ranAsRoot and the
         // rest, and records which filters produced this view.
-        var filteredResult = result.filtered(
-            items: items, describedBy: config.filterDescriptions
-        )
-        filteredResult = ScanResult(
-            schemaVersion: filteredResult.schemaVersion,
-            toolVersion: filteredResult.toolVersion,
-            scanDate: filteredResult.scanDate,
-            hostname: filteredResult.hostname,
-            osVersion: filteredResult.osVersion,
-            items: filteredResult.items,
-            errors: errors,
-            scanDuration: filteredResult.scanDuration,
-            ranAsRoot: filteredResult.ranAsRoot,
-            scannedCategories: allowedCategories ?? filteredResult.scannedCategories,
-            hadAuthoritativeLaunchdState: filteredResult.hadAuthoritativeLaunchdState,
-            appliedFilters: filteredResult.appliedFilters
-        )
-        return filteredResult
+        return scoped.filtered(items: items, describedBy: config.filterDescriptions)
     }
 
-    private static func outputResult(
-        _ result: ScanResult,
-        originalResult: ScanResult,
-        config: CLIConfig
-    ) throws {
-        switch config.format {
-        case .table:
+    private static func outputResult(_ result: ScanResult, config: CLIConfig) throws {
+        let destination = OutputDestination(path: config.outputPath)
+
+        if config.format == .table, destination == .standardOutput {
             if config.quiet {
-                Terminal.printQuiet(result, hideApple: false) // already filtered
-            } else if let path = config.outputPath {
-                // `-o report.txt` used to print to the terminal and write nothing,
-                // silently, with exit status 0.
-                let text = Terminal.renderTableOutput(
-                    result, originalResult: originalResult,
-                    verbose: config.verbose, isRoot: isRunningAsRoot
-                )
-                try writeOutput(Data(text.utf8), to: path)
+                Terminal.printQuiet(result)
             } else {
-                printTableOutput(result, originalResult: originalResult, config: config)
-            }
-
-        case .json:
-            if config.quiet {
-                Terminal.writeErr("note: --quiet has no effect with --format json")
-            }
-            let data = try JSONExporter().export(result)
-            try writeOutput(data, to: config.outputPath)
-
-        case .csv:
-            let csv = CSVExporter().export(result)
-            try writeOutput(Data(csv.utf8), to: config.outputPath)
-
-        case .html:
-            let html = HTMLExporter().export(result)
-            try writeOutput(Data(html.utf8), to: config.outputPath)
-        }
-    }
-
-    private static func printTableOutput(
-        _ result: ScanResult,
-        originalResult: ScanResult,
-        config: CLIConfig
-    ) {
-        Terminal.printScanHeader(result)
-        Terminal.printRiskSummary(result, hideApple: false)
-        Terminal.printAttentionItems(result.items)
-
-        // Group items by category
-        let grouped = Dictionary(grouping: result.items, by: \.category)
-
-        Terminal.sectionHeader("ALL ITEMS BY CATEGORY")
-
-        if config.verbose {
-            // Verbose: full detail per item
-            for category in PersistenceCategory.allCases {
-                guard let items = grouped[category], !items.isEmpty else { continue }
-
-                let sorted = items.sorted { $0.riskLevel > $1.riskLevel }
-                let countStr = "\(items.count) item\(items.count == 1 ? "" : "s")"
-                Terminal.write("")
-                Terminal.write(Terminal.styled(
-                    "-- \(category.displayName) (\(countStr)) ",
-                    "\u{001B}[1m"
-                ) + String(repeating: "-", count: max(0, 50 - category.displayName.count)))
-                Terminal.write("")
-
-                for item in sorted {
-                    Terminal.printItemVerbose(item)
-                }
-            }
-        } else {
-            // Compact: table view per category
-            for category in PersistenceCategory.allCases {
-                guard let items = grouped[category], !items.isEmpty else { continue }
-                Terminal.printCategoryTable(items, category: category)
-            }
-        }
-
-        // Always show errors from the original (unfiltered) result
-        Terminal.printErrors(originalResult.errors)
-
-        // Footer
-        Terminal.printFooter(result, isRoot: isRunningAsRoot)
-    }
-
-    private static func writeOutput(_ data: Data, to path: String?) throws {
-        guard let path else {
-            if let str = String(data: data, encoding: .utf8) {
-                Terminal.write(str)
+                Terminal.printTableReport(result, verbose: config.verbose)
             }
             return
         }
 
-        let expanded = (path as NSString).expandingTildeInPath
-
-        // A report can name every persistence mechanism on the machine, so it is
-        // created 0600 rather than at the default umask, and the write refuses to
-        // follow a symlink — under `sudo` that would otherwise be an arbitrary
-        // root-write primitive.
-        let fd = open(expanded, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            throw CLIError.exportError(
-                "cannot write \(expanded): \(String(cString: strerror(errno)))"
-            )
+        let data: Data
+        switch config.format {
+        case .table:
+            data = Data(Terminal.renderTableOutput(result, verbose: config.verbose).utf8)
+        case .json:
+            data = try JSONExporter().export(result)
+        case .csv:
+            data = Data(CSVExporter().export(result).utf8)
+        case .html:
+            data = Data(HTMLExporter().export(result).utf8)
         }
-        defer { close(fd) }
+        try OutputWriter.write(data, to: destination)
 
-        var written = 0
-        try data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            while written < data.count {
-                let n = write(fd, base.advanced(by: written), data.count - written)
-                if n <= 0 {
-                    throw CLIError.exportError(
-                        "short write to \(expanded): \(String(cString: strerror(errno)))"
-                    )
-                }
-                written += n
-            }
+        switch destination {
+        case .file where config.quiet:
+            // The report is in the file; stdout keeps the documented one-line
+            // summary. `--quiet -o` used to print it and write no file at all.
+            Terminal.printQuiet(result)
+        case .file(let path):
+            Terminal.writeErr("Written to \(path)")
+        case .standardOutput where config.quiet:
+            Terminal.writeErr("note: --quiet does not suppress a report written to stdout")
+        case .standardOutput:
+            break
         }
-        Terminal.writeErr("Written to \(expanded)")
     }
 
     // MARK: - Categories
 
-    private static func executeCategories(_ config: CLIConfig) {
-        // Check for --group filter
-        let groupFilter: CategoryGroup?
-        if let groupName = config.groupFilters.first {
-            groupFilter = CategoryGroup(rawValue: groupName)
-                ?? CategoryGroup.allCases.first { $0.rawValue.lowercased() == groupName.lowercased() }
+    private static func executeCategories(_ config: CLIConfig) throws {
+        let groups = try config.groupFilters.map(resolveGroup)
+        if groups.isEmpty {
+            Terminal.printCategoryList()
         } else {
-            groupFilter = nil
+            groups.forEach { Terminal.printCategoryList(group: $0) }
         }
-
-        Terminal.printCategoryList(group: groupFilter)
     }
 
     // MARK: - Groups
@@ -657,7 +664,8 @@ enum CLIRunner {
 
     // MARK: - Export
 
-    private static func executeExport(inputPath: String, config: CLIConfig) throws {
+    static func executeExport(inputPath: String, config: CLIConfig) throws -> Int32 {
+        let allowedCategories = try resolveCategories(config)
         let expandedPath = (inputPath as NSString).expandingTildeInPath
         guard FileManager.default.fileExists(atPath: expandedPath) else {
             throw CLIError.fileNotFound(inputPath)
@@ -674,22 +682,17 @@ enum CLIRunner {
             throw CLIError.exportError("failed to parse JSON: \(error.localizedDescription)")
         }
 
-        switch config.format {
-        case .table:
-            printTableOutput(result, originalResult: result, config: config)
-
-        case .json:
-            let exported = try JSONExporter().export(result)
-            try writeOutput(exported, to: config.outputPath)
-
-        case .csv:
-            let csv = CSVExporter().export(result)
-            try writeOutput(Data(csv.utf8), to: config.outputPath)
-
-        case .html:
-            let html = HTMLExporter().export(result)
-            try writeOutput(Data(html.utf8), to: config.outputPath)
+        // A gate can only judge what the report still contains.
+        let removed = result.appliedFilters.filter { filter in
+            ["minimum risk", "unsigned only", "third-party only", "search"]
+                .contains(where: filter.hasPrefix)
         }
+        if config.failOn != nil, !removed.isEmpty {
+            Terminal.warning("this report was filtered when it was saved ("
+                             + removed.joined(separator: "; ")
+                             + "); --fail-on cannot see the items that were removed")
+        }
+        return try report(result, config: config, allowedCategories: allowedCategories)
     }
 
     // MARK: - Help
@@ -705,5 +708,34 @@ enum CLIRunner {
         default:
             Terminal.printUsage()
         }
+    }
+}
+
+/// Turns SIGINT into a callback for as long as it exists.
+final class InterruptHandler {
+    private let source: DispatchSourceSignal
+
+    init(_ onInterrupt: @escaping @Sendable () -> Void) {
+        // A handler that does nothing, rather than SIG_IGN: the programs scanners
+        // start would inherit being immune to Ctrl-C.
+        signal(SIGINT) { _ in }
+        source = DispatchSource.makeSignalSource(
+            signal: SIGINT, queue: DispatchQueue(label: "launchaudit.interrupt")
+        )
+        nonisolated(unsafe) var isSecond = false // touched only on that queue
+        source.setEventHandler {
+            if isSecond { Darwin._exit(CLIRunner.interruptedStatus) }
+            isSecond = true
+            Terminal.clearProgress()
+            Terminal.writeErr("Interrupted: reporting what was found so far. "
+                              + "Press Ctrl-C again to quit now.")
+            onInterrupt()
+        }
+        source.resume()
+    }
+
+    func stop() {
+        source.cancel()
+        signal(SIGINT, SIG_DFL)
     }
 }

@@ -22,13 +22,15 @@ public struct KextScanner: PersistenceScanner {
         // Walk every directory `scanPaths` declares. `/Library/StagedExtensions`
         // and `/System/Library/Extensions` were declared but never opened.
         for directory in scanPaths {
-            guard PathUtilities.exists(directory) else { continue }
-            for kextPath in PathUtilities.listBundles(in: directory, withExtension: "kext") {
+            let (contents, errors) = entries(in: directory, includeDirectories: true)
+            outcome.errors += errors
+            for kextPath in contents where (kextPath as NSString).pathExtension == "kext" {
                 if let item = parseKext(at: kextPath, owner: .system) {
                     outcome.items.append(item)
                 }
             }
         }
+        outcome.items = Self.mergingStagedCopies(outcome.items)
 
         // Query loaded kexts via kmutil — direct exec, no /bin/sh fork.
         guard let output = await ProcessRunner.shared.tryRun(
@@ -37,7 +39,8 @@ public struct KextScanner: PersistenceScanner {
             outcome.errors.append(ScanError(
                 category: category,
                 message: "kmutil showloaded produced no output — loaded-kext state unknown",
-                isPermissionDenied: false
+                isPermissionDenied: false,
+                lostCoverage: true
             ))
             return outcome
         }
@@ -59,7 +62,7 @@ public struct KextScanner: PersistenceScanner {
         // A kext loaded in the kernel with no bundle on disk is a genuine anomaly
         // and used to be invisible: the loaded list was only ever used to annotate
         // items already discovered on disk.
-        for label in loaded.subtracting(onDisk) {
+        for label in loaded.subtracting(onDisk).sorted() {
             // Apple's own kexts live on the sealed volume, which is not scanned.
             guard !RiskAnalyzer.isKnownAppleLabel(label) else { continue }
             outcome.items.append(PersistenceItem(
@@ -82,6 +85,38 @@ public struct KextScanner: PersistenceScanner {
         }
 
         return outcome
+    }
+
+    private static let stagingPrefix = "/Library/StagedExtensions/"
+
+    /// Fold a staged kext into the original it was copied from.
+    ///
+    /// Approving a kext copies it to `/Library/StagedExtensions` + its original
+    /// path, so each one used to be listed twice. Copies are merged only when the
+    /// identifier and version agree; a stale or altered copy stays its own row.
+    static func mergingStagedCopies(_ items: [PersistenceItem]) -> [PersistenceItem] {
+        var result: [PersistenceItem] = []
+        var indexByPath: [String: Int] = [:]
+        let isStaged = { (item: PersistenceItem) in
+            item.configPath?.hasPrefix(stagingPrefix) ?? false
+        }
+
+        for item in items.filter({ !isStaged($0) }) {
+            if let path = item.configPath { indexByPath[path] = result.count }
+            result.append(item)
+        }
+        for item in items.filter(isStaged) {
+            guard let staged = item.configPath else { continue }
+            let original = "/" + staged.dropFirst(stagingPrefix.count)
+            if let index = indexByPath[original],
+               item.label != nil, result[index].label == item.label,
+               result[index].rawMetadata["CFBundleVersion"] == item.rawMetadata["CFBundleVersion"] {
+                result[index].rawMetadata["StagedCopy"] = .string(staged)
+            } else {
+                result.append(item)
+            }
+        }
+        return result
     }
 
     private func parseKext(at path: String, owner: ItemOwner) -> PersistenceItem? {

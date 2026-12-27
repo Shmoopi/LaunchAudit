@@ -11,32 +11,31 @@ struct ItemListView: View {
         }
     }
 
-    @EnvironmentObject var viewModel: ScanViewModel
+    @Environment(ScanViewModel.self) private var viewModel
     let scope: Scope
-    @Binding var selectedItem: PersistenceItem?
-
-    @State private var selectedItemIDs: Set<PersistenceItem.ID> = []
-    @State private var sortOrder: [ItemComparator] = [ItemComparator(.risk, order: .reverse)]
 
     var body: some View {
-        // Sorted once per render; this used to sort twice (once for the emptiness
-        // check, once for the table) on every view-model change.
-        let rows = filteredItems.sorted(using: sortOrder)
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider()
 
-            if rows.isEmpty {
+            if items.isEmpty {
                 emptyState
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                table(rows)
+                ScrollViewReader { proxy in
+                    table(items)
+                        .task(id: viewModel.scrollTarget) {
+                            guard let target = viewModel.scrollTarget else { return }
+                            // The table may have been created by the same change
+                            // that asked for the scroll; let it lay out first.
+                            try? await Task.sleep(for: .milliseconds(50))
+                            guard !Task.isCancelled else { return }
+                            proxy.scrollTo(target, anchor: .center)
+                            viewModel.scrollTarget = nil
+                        }
+                }
             }
-        }
-        .onChange(of: selectedItemIDs) { _, ids in
-            selectedItem = ids.count == 1
-                ? filteredItems.first { ids.contains($0.id) }
-                : nil
         }
     }
 
@@ -50,12 +49,13 @@ struct ItemListView: View {
                     .accessibilityHidden(true)
                 Text(scope.category?.displayName ?? "All Items")
                     .font(.title3.bold())
-                // Correct pluralization: this used to render "(1 items)".
-                Text("^[\(filteredItems.count) item](inflect: true)")
+                    .accessibilityAddTraits(.isHeader)
+                Text("^[\(items.count) item](inflect: true)")
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer()
             }
+            .lineLimit(1)
 
             if let category = scope.category {
                 Text(category.description)
@@ -63,58 +63,75 @@ struct ItemListView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if viewModel.isCoverageBlocked(for: category) {
-                    Label(
-                        "This category could not be fully scanned — it needs "
-                            + "administrator privileges.",
-                        systemImage: "lock.fill"
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                if let note = coverageNote(for: category) {
+                    Label(note, systemImage: viewModel.coverage(for: category).sfSymbol)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .help(viewModel.coverageMessages(for: category).joined(separator: "\n"))
                 }
             }
         }
         .padding()
     }
 
+    private func coverageNote(for category: PersistenceCategory) -> String? {
+        switch viewModel.coverage(for: category) {
+        case .complete:
+            return nil
+        case .blocked:
+            return "This category could not be fully scanned. It needs administrator "
+                + "privileges or another permission."
+        case .failed:
+            return viewModel.coverageMessages(for: category).first
+                ?? "This category could not be fully scanned."
+        case .notScanned:
+            return "The scan was stopped before this category was checked."
+        }
+    }
+
     // MARK: - Empty states
 
-    /// An empty list has three quite different meanings, and a security tool must
-    /// not conflate them. Previously all three rendered as a bare grid of empty
-    /// placeholder rows with no text at all.
+    /// An empty list has several quite different meanings, and a security tool must
+    /// not conflate them.
     @ViewBuilder
     private var emptyState: some View {
-        if !viewModel.searchText.isEmpty {
-            ContentUnavailableView.search(text: viewModel.searchText)
-        } else if viewModel.hasActiveFilters, unfilteredCount > 0 {
-            ContentUnavailableView {
-                Label("No Matching Items", systemImage: "line.3.horizontal.decrease.circle")
-            } description: {
-                // One literal, so it stays a `LocalizedStringKey`. Joining two
-                // literals with `+` produced a plain `String`, which skips Markdown
-                // and printed the `^[…](inflect: true)` syntax verbatim.
-                Text("^[\(unfilteredCount) item](inflect: true) found, but none match the active filters.")
-            } actions: {
-                Button("Clear Filters") { viewModel.clearFilters() }
-                    .buttonStyle(.borderedProminent)
-            }
-        } else if let category = scope.category, viewModel.isCoverageBlocked(for: category) {
-            ContentUnavailableView {
-                Label("Coverage Incomplete", systemImage: "lock.fill")
-            } description: {
-                Text("This category needs administrator privileges, so it was not "
-                     + "scanned. This is not the same as finding nothing.")
-            } actions: {
-                Button("How to Grant Access") { viewModel.openLoginItemsSettings() }
-            }
-        } else if viewModel.lastResult == nil {
+        if viewModel.lastResult == nil {
             ContentUnavailableView {
                 Label("No Scan Yet", systemImage: "magnifyingglass")
             } description: {
                 Text("Run a scan to see what is configured to launch on this Mac.")
             } actions: {
-                Button("Scan Now") { viewModel.startScanTask() }
+                Button("Scan Now") { viewModel.startScan() }
                     .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isScanning)
+            }
+        } else if !viewModel.filter.query.isEmpty {
+            searchEmptyState
+        } else if viewModel.hasActiveFilters, unfilteredCount > 0 {
+            ContentUnavailableView {
+                Label("No Matching Items", systemImage: "line.3.horizontal.decrease.circle")
+            } description: {
+                // One literal, so it stays a `LocalizedStringKey`: a `String` skips
+                // Markdown and prints the inflection syntax verbatim.
+                Text("^[\(unfilteredCount) item](inflect: true) found, but none match the active filters.")
+            } actions: {
+                Button("Clear Filters") { viewModel.clearFilters() }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else if let category = scope.category, viewModel.coverage(for: category) != .complete {
+            ContentUnavailableView {
+                Label("Coverage Incomplete",
+                      systemImage: viewModel.coverage(for: category).sfSymbol)
+            } description: {
+                Text("This category was not fully scanned. This is not the same as finding "
+                     + "nothing.")
+            } actions: {
+                if viewModel.isCoverageBlocked(for: category) {
+                    HelperActionButton()
+                } else {
+                    Button("Scan Again") { viewModel.startScan() }
+                        .disabled(viewModel.isScanning)
+                }
             }
         } else if let category = scope.category {
             ContentUnavailableView {
@@ -126,12 +143,46 @@ struct ItemListView: View {
             ContentUnavailableView(
                 "No Items",
                 systemImage: "checkmark.circle",
-                description: Text("Nothing matched.")
+                description: Text("Nothing was found.")
             )
         }
     }
 
+    /// Says where the matches are when they are not here.
+    private var searchEmptyState: some View {
+        ContentUnavailableView {
+            Label("No Results for “\(viewModel.filter.query)”", systemImage: "magnifyingglass")
+        } description: {
+            if scope.category != nil, !viewModel.filteredItems.isEmpty {
+                Text("There are matches in other categories.")
+            } else if viewModel.searchMatchCount > 0 {
+                Text("^[\(viewModel.searchMatchCount) match](inflect: true) hidden by the other filters.")
+            } else {
+                Text("Search covers names, paths, arguments, developers, team IDs, findings and metadata.")
+            }
+        } actions: {
+            if scope.category != nil, !viewModel.filteredItems.isEmpty {
+                Button("Search All Items (\(viewModel.filteredItems.count))") {
+                    viewModel.sidebarSelection = .allItems
+                }
+                .buttonStyle(.borderedProminent)
+            } else if viewModel.searchMatchCount > 0 {
+                Button("Show All Matches (\(viewModel.searchMatchCount))") {
+                    viewModel.clearFiltersKeepingSearch()
+                    viewModel.sidebarSelection = .allItems
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button("Clear Search") { viewModel.searchText = "" }
+            }
+        }
+    }
+
     // MARK: - Table
+
+    private var tableSelection: Binding<Set<PersistenceItem.ID>> {
+        Binding { viewModel.selectedItemIDs } set: { viewModel.select($0) }
+    }
 
     /// Two concrete tables rather than one with a conditional column.
     ///
@@ -141,8 +192,9 @@ struct ItemListView: View {
     /// branches cannot drift.
     @ViewBuilder
     private func table(_ rows: [PersistenceItem]) -> some View {
+        @Bindable var viewModel = viewModel
         if scope.category == nil {
-            Table(rows, selection: $selectedItemIDs, sortOrder: $sortOrder) {
+            Table(rows, selection: tableSelection, sortOrder: $viewModel.sortOrder) {
                 riskColumn
                 categoryColumn
                 nameColumn
@@ -153,7 +205,7 @@ struct ItemListView: View {
             }
             .modifier(tableBehavior)
         } else {
-            Table(rows, selection: $selectedItemIDs, sortOrder: $sortOrder) {
+            Table(rows, selection: tableSelection, sortOrder: $viewModel.sortOrder) {
                 riskColumn
                 nameColumn
                 statusColumn
@@ -169,9 +221,10 @@ struct ItemListView: View {
         TableBehavior(
             menu: { ids in AnyView(contextMenu(for: ids)) },
             primaryAction: { ids in
-                // Double-click focuses the inspector rather than opening a second,
-                // differently-populated detail surface.
-                selectedItem = filteredItems.first { ids.contains($0.id) }
+                viewModel.select(ids)
+                // Said outright: the selection may not have changed, and the
+                // inspector may have been closed since.
+                viewModel.openInspector()
             }
         )
     }
@@ -193,53 +246,29 @@ struct ItemListView: View {
 
     @ViewBuilder
     private func contextMenu(for ids: Set<PersistenceItem.ID>) -> some View {
-        let items = filteredItems.filter { ids.contains($0.id) }
+        let items = items.filter { ids.contains($0.id) }
         if !items.isEmpty {
             let paths = items.compactMap { $0.configPath ?? $0.executablePath }
 
-            if items.count == 1, let path = paths.first {
-                Button("Reveal in Finder") {
-                    NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
-                }
+            if items.count == 1 {
+                Button("View Details") { viewModel.inspect(items[0]) }
+                if let path = paths.first { RevealMenuItem(path: path) }
+                Divider()
             }
             if !paths.isEmpty {
-                // Bulk actions: selecting several rows and copying their paths was
-                // impossible, because the menu only ever acted on `ids.first`.
                 Button(paths.count == 1 ? "Copy Path" : "Copy \(paths.count) Paths") {
-                    copyToPasteboard(paths.joined(separator: "\n"))
+                    Pasteboard.copy(paths.joined(separator: "\n"))
                 }
             }
             Button(items.count == 1 ? "Copy Details" : "Copy \(items.count) Items as Text") {
-                copyToPasteboard(items.map(summary).joined(separator: "\n\n"))
+                Pasteboard.copy(ItemText.describe(items))
             }
             if let hint = items.first?.category.investigationHint, items.count == 1 {
                 Divider()
-                Button("Copy Investigation Command") {
-                    copyToPasteboard(hint)
-                }
+                Button("Copy Investigation Command") { Pasteboard.copy(hint) }
             }
         }
     }
-
-    private func summary(_ item: PersistenceItem) -> String {
-        var lines = [
-            "\(item.name) — \(item.riskLevel.displayName)",
-            "Category: \(item.category.displayName)",
-        ]
-        if let path = item.configPath { lines.append("Config: \(path)") }
-        if let path = item.executablePath { lines.append("Executable: \(path)") }
-        if !item.riskReasons.isEmpty {
-            lines.append("Findings: \(item.riskReasons.joined(separator: "; "))")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
-
-
 
     // MARK: - Table Columns (broken out to help the type checker)
 
@@ -293,10 +322,10 @@ struct ItemListView: View {
     }
 
     private var signingColumn: some TableColumnContent<PersistenceItem, ItemComparator> {
-        TableColumn("Signed", sortUsing: ItemComparator(.signing)) { (item: PersistenceItem) in
-            SigningCellView(signingInfo: item.signingInfo)
+        TableColumn("Signature", sortUsing: ItemComparator(.signing)) { (item: PersistenceItem) in
+            SigningCellView(state: item.signingState)
         }
-        .width(min: 90, ideal: 110)
+        .width(min: 100, ideal: 130)
     }
 
     private var developerColumn: some TableColumnContent<PersistenceItem, ItemComparator> {
@@ -306,6 +335,7 @@ struct ItemListView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .foregroundStyle(item.source.isApple ? .secondary : .primary)
+                .help(item.source.displayName)
         }
         .width(min: 80, ideal: 120)
     }
@@ -323,7 +353,8 @@ struct ItemListView: View {
         .width(min: 100, ideal: 200)
     }
 
-    private var filteredItems: [PersistenceItem] {
+    /// Already filtered and sorted by the view model.
+    private var items: [PersistenceItem] {
         switch scope {
         case .everything: return viewModel.filteredItems
         case .category(let category): return viewModel.filteredItems(for: category)
@@ -338,154 +369,22 @@ struct ItemListView: View {
     }
 }
 
-// MARK: - Signing Cell
-
-private struct SigningCellView: View {
-    let signingInfo: SigningInfo?
-
-    var body: some View {
-        // Distinct glyphs per state, not just distinct tints — the previous version
-        // separated "Signed" from "Notarized" purely by seal color.
-        switch state {
-        case .notarized:
-            cell("Notarized", symbol: "checkmark.seal.fill", tint: .green)
-        case .apple:
-            cell("Apple", symbol: "apple.logo", tint: .secondary)
-        case .signed:
-            cell("Signed", symbol: "seal.fill", tint: .yellow)
-        case .adHoc:
-            cell("Ad-hoc", symbol: "questionmark.seal.fill", tint: .orange)
-        case .unsigned:
-            cell("Unsigned", symbol: "xmark.seal.fill", tint: .red)
-        case .unverified:
-            // Explicitly named, not a bare "--" that reads as missing data.
-            cell("Not verified", symbol: "seal", tint: .secondary)
+extension CategoryCoverage {
+    var sfSymbol: String {
+        switch self {
+        case .complete: return "checkmark.circle"
+        case .blocked: return "lock.fill"
+        case .failed: return "exclamationmark.triangle"
+        case .notScanned: return "circle.dashed"
         }
     }
 
-    private func cell(_ text: String, symbol: String, tint: Color) -> some View {
-        Label {
-            Text(text).font(.caption)
-        } icon: {
-            Image(systemName: symbol).foregroundStyle(tint)
+    var accessibilityDescription: String? {
+        switch self {
+        case .complete: return nil
+        case .blocked: return "coverage incomplete, needs privileges"
+        case .failed: return "coverage incomplete, an error occurred"
+        case .notScanned: return "not scanned"
         }
-        .accessibilityLabel("Signature: \(text)")
-        .help(helpText)
-    }
-
-    private enum State { case notarized, apple, signed, adHoc, unsigned, unverified }
-
-    private var state: State {
-        guard let info = signingInfo else { return .unverified }
-        if !info.isSigned { return .unsigned }
-        if info.isAppleSigned { return .apple }
-        if info.isNotarized { return .notarized }
-        if info.isAdHocSigned { return .adHoc }
-        return .signed
-    }
-
-    private var helpText: String {
-        switch state {
-        case .notarized: return "Signed by an identified developer and notarized by Apple."
-        case .apple: return "Signed by Apple as part of macOS."
-        case .signed: return "Validly signed, but not notarized by Apple."
-        case .adHoc: return "Has a signature, but no developer identity behind it."
-        case .unsigned: return "No valid code signature."
-        case .unverified:
-            return "The signature could not be checked — this is not the same as unsigned."
-        }
-    }
-}
-
-// MARK: - Sort Keys
-
-extension PersistenceItem {
-    /// Sort key for risk level (uses sortOrder from RiskLevel).
-    var riskSortKey: Int {
-        riskLevel.sortOrder
-    }
-
-    var categorySortKey: String {
-        category.displayName
-    }
-
-    /// Sort key for enabled/disabled status (enabled sorts above disabled).
-    var statusSortKey: Int {
-        isEnabled ? 1 : 0
-    }
-
-    /// Sort key for signing state: 0 = unverified, 1 = unsigned, 2 = ad-hoc,
-    /// 3 = signed, 4 = notarized, 5 = Apple.
-    var signingSortKey: Int {
-        guard let info = signingInfo else { return 0 }
-        if !info.isSigned { return 1 }
-        if info.isAppleSigned { return 5 }
-        if info.isAdHocSigned { return 2 }
-        if info.isNotarized { return 4 }
-        return 3
-    }
-
-    /// Sort key for developer column.
-    var developerSortKey: String {
-        source.displayName
-    }
-
-    /// Sort key for path column.
-    var pathSortKey: String {
-        configPath ?? executablePath ?? ""
-    }
-}
-
-
-// MARK: - Sorting
-
-/// A `Sendable` sort comparator for the items table.
-///
-/// `KeyPathComparator` would be the obvious choice, but `KeyPath` does not conform
-/// to `Sendable` (swiftlang/swift#69487), so storing one in `@State` on a
-/// `@MainActor` view warns today and fails to compile under the Swift 6 language
-/// mode. Selecting the field with an enum keeps the comparator a plain value type.
-struct ItemComparator: SortComparator, Hashable, Sendable {
-    enum Field: Hashable, Sendable {
-        case risk, category, name, status, signing, developer, path
-    }
-
-    var field: Field
-    var order: SortOrder
-
-    init(_ field: Field, order: SortOrder = .forward) {
-        self.field = field
-        self.order = order
-    }
-
-    func compare(_ lhs: PersistenceItem, _ rhs: PersistenceItem) -> ComparisonResult {
-        let result: ComparisonResult
-        switch field {
-        case .risk:
-            result = compareValues(lhs.riskSortKey, rhs.riskSortKey)
-        case .status:
-            result = compareValues(lhs.statusSortKey, rhs.statusSortKey)
-        case .signing:
-            result = compareValues(lhs.signingSortKey, rhs.signingSortKey)
-        case .category:
-            result = lhs.categorySortKey.localizedStandardCompare(rhs.categorySortKey)
-        case .name:
-            result = lhs.name.localizedStandardCompare(rhs.name)
-        case .developer:
-            result = lhs.developerSortKey.localizedStandardCompare(rhs.developerSortKey)
-        case .path:
-            result = lhs.pathSortKey.localizedStandardCompare(rhs.pathSortKey)
-        }
-        guard order == .reverse else { return result }
-        switch result {
-        case .orderedAscending: return .orderedDescending
-        case .orderedDescending: return .orderedAscending
-        case .orderedSame: return .orderedSame
-        }
-    }
-
-    private func compareValues(_ lhs: Int, _ rhs: Int) -> ComparisonResult {
-        if lhs == rhs { return .orderedSame }
-        return lhs < rhs ? .orderedAscending : .orderedDescending
     }
 }

@@ -50,6 +50,8 @@ public struct HTMLExporter: Sendable {
             </p>
         </header>
 
+        \(partialBanner(result))
+
         \(summaryCards(total: result.items.count, counts: counts))
 
         \(coverageSection(result))
@@ -71,6 +73,15 @@ public struct HTMLExporter: Sendable {
     }
 
     // MARK: - Summary
+
+    private func partialBanner(_ result: ScanResult) -> String {
+        guard result.isPartial else { return "" }
+        return """
+        <p class="partial" role="alert"><strong>Partial scan.</strong> It was stopped before \
+        it finished. What is listed is real, but something missing from this report \
+        may still be on the Mac.</p>
+        """
+    }
 
     /// Totals per risk level. Each card is also a one-click risk filter.
     private func summaryCards(total: Int, counts: [RiskLevel: Int]) -> String {
@@ -102,8 +113,8 @@ public struct HTMLExporter: Sendable {
 
         if !result.ranAsRoot {
             notes.append(
-                "Run without root privileges — categories requiring elevation were "
-                + "skipped. Re-run with <code>sudo launchaudit scan</code> for full coverage."
+                "Run without root privileges. Whatever that kept from being read is listed "
+                + "below; re-run with <code>sudo launchaudit scan</code> for full coverage."
             )
         }
         if !result.hadAuthoritativeLaunchdState {
@@ -126,7 +137,8 @@ public struct HTMLExporter: Sendable {
         }
         for error in result.errors {
             let scope = error.category?.displayName ?? "Scan"
-            let label = error.isPermissionDenied ? "permission denied" : "error"
+            let label = error.isPermissionDenied
+                ? "permission denied" : (error.lostCoverage ? "not examined" : "error")
             notes.append(
                 "<strong>\(escapeHTML(scope))</strong> (\(label)): " + escapeHTML(error.message)
             )
@@ -170,8 +182,8 @@ public struct HTMLExporter: Sendable {
         }
 
         var signatureOptions = "<option value=\"\">Any signature</option>\n"
-        for state in SignatureState.allCases {
-            signatureOptions += "<option value=\"\(state.rawValue)\">\(state.label)</option>\n"
+        for state in SignatureSummary.allCases {
+            signatureOptions += "<option value=\"\(state.rawValue)\">\(state.title)</option>\n"
         }
 
         return """
@@ -228,7 +240,7 @@ public struct HTMLExporter: Sendable {
     }
 
     private func row(for item: PersistenceItem) -> String {
-        let signature = SignatureState(item.signingInfo)
+        let signature = item.signatureSummary
         let path = item.configPath ?? item.executablePath ?? ""
         let developer = item.source.displayName
         // Mirrors the app's "Hide Apple System Items": never hides High or Critical.
@@ -286,12 +298,27 @@ public struct HTMLExporter: Sendable {
             <td class="details">\(details)</td>
             <td title="\(escapeHTML(categoryTitle))">\(escapeHTML(item.category.displayName))</td>
             <td><span class="status status-\(item.isEnabled ? "on" : "off")">\(item.isEnabled ? "Enabled" : "Disabled")</span></td>
-            <td><span class="sig sig-\(signature.rawValue)" title="\(signature.help)">\(signature.label)</span></td>
+            <td><span class="sig sig-\(signature.rawValue)" title="\(signature.explanation)">\(signature.title)</span>\(signatureDetail(item.signingInfo))</td>
             <td>\(escapeHTML(developer))</td>
             <td class="path">\(pathCell)</td>
         </tr>
 
         """
+    }
+
+    /// What the one-word state leaves out: why there is no verdict, what is unknown
+    /// about notarization, and an identity the signature claims but does not prove.
+    private func signatureDetail(_ info: SigningInfo?) -> String {
+        guard let info else { return "" }
+        var notes: [String] = []
+        if info.isUnverifiable { notes.append(info.status.displayName) }
+        if info.notarization == .unknownOffline {
+            notes.append("Notarization not confirmed offline")
+        }
+        if let claimed = info.claimedTeamIdentifier {
+            notes.append("Claims team \(claimed) (unverified)")
+        }
+        return notes.map { "<div class=\"sub\">\(escapeHTML($0))</div>" }.joined()
     }
 
     /// Definitions, so a reader who did not run the scan can interpret it.
@@ -306,9 +333,11 @@ public struct HTMLExporter: Sendable {
         <dl>
             <dt><span class="badge badge-critical">Critical</span></dt><dd>Direct code-injection vector, or code in a world-writable location. Investigate first.</dd>
             <dt><span class="badge badge-high">High</span></dt><dd>Unsigned, ad-hoc signed, or privileged code whose author cannot be established.</dd>
-            <dt><span class="badge badge-medium">Medium</span></dt><dd>Signed but not notarized, or a signature that could not be verified.</dd>
+            <dt><span class="badge badge-medium">Medium</span></dt><dd>Signed but not confirmed as notarized, or a signature that could not be verified.</dd>
             <dt><span class="badge badge-low">Low</span></dt><dd>Notarized software from an identifiable developer.</dd>
             <dt><span class="badge badge-informational">Info</span></dt><dd>Apple-provided system components.</dd>
+            <dt><span class="sig sig-unconfirmed">Signed*</span></dt><dd>\(SignatureSummary.notarizationUnconfirmed.explanation)</dd>
+            <dt><span class="sig sig-modified">Modified</span></dt><dd>\(SignatureSummary.modified.explanation) Investigate.</dd>
             <dt><span class="sig sig-unverified">Not verified</span></dt><dd>No signature check was possible — this is not the same as unsigned.</dd>
         </dl>
         </section>
@@ -317,65 +346,26 @@ public struct HTMLExporter: Sendable {
 
     /// Escape for HTML text and attribute contexts.
     ///
-    /// `&` must be replaced first, or the entities introduced by the later
-    /// replacements would themselves be double-escaped.
+    /// Works on unicode scalars, not on `String` matching. Swift compares whole
+    /// grapheme clusters, so a `"` followed by a combining mark (U+0301) is a
+    /// different `Character` from `"` and `replacingOccurrences` left it alone —
+    /// but a browser tokenizes code points and still sees the quote. A launchd
+    /// `Label` of that shape closed the attribute and could hide its own row.
     func escapeHTML(_ text: String) -> String {
-        text.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: "&#39;")
-            .replacingOccurrences(of: "`", with: "&#96;")
-    }
-}
-
-// MARK: - Signature state
-
-/// The signature column, with the same states and wording as the app's table.
-private enum SignatureState: String, CaseIterable {
-    case apple, notarized, signed, adHoc = "adhoc", unsigned, unverified
-
-    init(_ info: SigningInfo?) {
-        guard let info else { self = .unverified; return }
-        if !info.isSigned { self = .unsigned }
-        else if info.isAppleSigned { self = .apple }
-        else if info.isNotarized { self = .notarized }
-        else if info.isAdHocSigned { self = .adHoc }
-        else { self = .signed }
-    }
-
-    var label: String {
-        switch self {
-        case .apple: return "Apple"
-        case .notarized: return "Notarized"
-        case .signed: return "Signed"
-        case .adHoc: return "Ad-hoc"
-        case .unsigned: return "Unsigned"
-        case .unverified: return "Not verified"
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "&": out.append(contentsOf: "&amp;".unicodeScalars)
+            case "<": out.append(contentsOf: "&lt;".unicodeScalars)
+            case ">": out.append(contentsOf: "&gt;".unicodeScalars)
+            case "\"": out.append(contentsOf: "&quot;".unicodeScalars)
+            case "'": out.append(contentsOf: "&#39;".unicodeScalars)
+            case "`": out.append(contentsOf: "&#96;".unicodeScalars)
+            default: out.append(scalar)
+            }
         }
-    }
-
-    var help: String {
-        switch self {
-        case .apple: return "Signed by Apple as part of macOS."
-        case .notarized: return "Signed by an identified developer and notarized by Apple."
-        case .signed: return "Validly signed, but not notarized by Apple."
-        case .adHoc: return "Has a signature, but no developer identity behind it."
-        case .unsigned: return "No valid code signature."
-        case .unverified: return "The signature could not be checked; not the same as unsigned."
-        }
-    }
-
-    /// Most trustworthy last, so an ascending sort puts the worst first.
-    var sortOrder: Int {
-        switch self {
-        case .unsigned: return 0
-        case .adHoc: return 1
-        case .unverified: return 2
-        case .signed: return 3
-        case .notarized: return 4
-        case .apple: return 5
-        }
+        return String(out)
     }
 }
 
@@ -424,6 +414,8 @@ private extension HTMLExporter {
     .card-medium .num { color: #b58a00; } .card-low .num { color: var(--low); }
     .card-zero .num { color: var(--muted); }
 
+    .partial { background: var(--warn-bg); border: 2px solid var(--high); border-radius: 12px;
+               padding: 12px 16px; margin: 0 0 20px; }
     .coverage { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 12px;
                 padding: 12px 16px; margin-bottom: 20px; }
     .coverage p { margin: 0; }
@@ -484,8 +476,11 @@ private extension HTMLExporter {
     .status-off { color: var(--muted); }
     .sig::before { display: inline-block; width: 1.1em; }
     .sig-apple::before { content: ""; } .sig-notarized::before { content: "✓"; color: var(--low); }
-    .sig-signed::before { content: "•"; } .sig-adhoc::before { content: "?"; color: var(--high); }
+    .sig-appstore::before { content: "✓"; color: var(--low); }
+    .sig-signed::before, .sig-unconfirmed::before, .sig-notnotarized::before { content: "•"; } .sig-adhoc::before { content: "?"; color: var(--high); }
     .sig-unsigned::before { content: "✕"; color: var(--critical); }
+    .sig-modified, .sig-revoked, .sig-untrusted { color: var(--critical); font-weight: 600; }
+    .sig-modified::before, .sig-revoked::before, .sig-untrusted::before { content: "!"; }
     .sig-unverified { color: var(--muted); } .sig-unverified::before { content: "–"; }
 
     .legend { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }

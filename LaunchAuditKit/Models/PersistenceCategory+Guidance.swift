@@ -25,8 +25,9 @@ extension PersistenceCategory {
             return "Usually empty on macOS — launchd replaced cron. A populated "
                 + "crontab is worth reading line by line."
         case .periodicTasks:
-            return "Apple's stock daily/weekly/monthly maintenance scripts. "
-                + "Third-party additions here are unusual."
+            return "Empty on current macOS, which no longer includes periodic: leftover "
+                + "scripts are not run. Older versions have Apple's stock "
+                + "daily/weekly/monthly maintenance scripts; other additions are unusual."
         case .loginHooks:
             return "Empty. Login hooks were deprecated years ago; anything present "
                 + "was deliberately installed."

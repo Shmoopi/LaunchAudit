@@ -5,14 +5,6 @@ import Foundation
 /// Terminal output utilities with ANSI color support and structured formatting.
 enum Terminal {
 
-    // MARK: - Bundle Info
-
-    static let appVersion: String =
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
-
-    static let appCopyright: String =
-        Bundle.main.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String ?? "Shmoopi LLC"
-
     /// Whether color output is enabled (respects NO_COLOR, pipe detection).
     nonisolated(unsafe) static var colorEnabled: Bool = {
         let env = ProcessInfo.processInfo.environment
@@ -60,18 +52,24 @@ enum Terminal {
     /// output — and with a cursor-positioning prefix it can forge a neighbouring
     /// row's "Signed: Yes (Apple)".
     ///
+    /// CR and LF are replaced as well: every field printed here is a single line, a
+    /// newline in a Label printed a second, fake row, and a carriage return
+    /// overwrote the item's own. Tabs are kept.
+    ///
     /// `visibleWidth` only strips CSI for column math; it never removed the bytes.
     static func sanitize(_ text: String) -> String {
         var out = String.UnicodeScalarView()
         out.reserveCapacity(text.unicodeScalars.count)
         for scalar in text.unicodeScalars {
             switch scalar.value {
-            // C0 controls, except tab and newline which callers handle themselves.
-            case 0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F:
+            // C0 controls, except tab.
+            case 0x00...0x08, 0x0A...0x1F:
                 out.append("\u{FFFD}")
             case 0x7F:                      // DEL
                 out.append("\u{FFFD}")
             case 0x80...0x9F:               // C1, includes 8-bit CSI and OSC
+                out.append("\u{FFFD}")
+            case 0x2028, 0x2029:            // Line and paragraph separators
                 out.append("\u{FFFD}")
             // Bidi overrides: a cheap way to make `evil.plist` render reversed.
             case 0x202A...0x202E, 0x2066...0x2069:
@@ -188,17 +186,32 @@ enum Terminal {
     }
 
     static func writeErr(_ text: String) {
-        FileHandle.standardError.write(Data((text + "\n").utf8))
+        writeRawErr(text + "\n")
+    }
+
+    /// `FileHandle.write` raises an exception when stderr is closed (`2>&-`), which
+    /// aborted the process. A diagnostic nobody can see is not worth dying for.
+    private static func writeRawErr(_ text: String) {
+        let bytes = Array(text.utf8)
+        var offset = 0
+        while offset < bytes.count {
+            let count = bytes[offset...].withUnsafeBytes {
+                Darwin.write(STDERR_FILENO, $0.baseAddress, $0.count)
+            }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { return }
+            offset += count
+        }
     }
 
     static func error(_ message: String) {
         let prefix = colorEnabled ? styled("error:", bold, red) : "error:"
-        writeErr("\(prefix) \(message)")
+        writeErr("\(prefix) \(sanitize(message))")
     }
 
     static func warning(_ message: String) {
         let prefix = colorEnabled ? styled("warning:", bold, yellow) : "warning:"
-        writeErr("\(prefix) \(message)")
+        writeErr("\(prefix) \(sanitize(message))")
     }
 
     // MARK: - Progress Display
@@ -206,14 +219,13 @@ enum Terminal {
     /// Overwrite the current stderr line with a progress message.
     static func progress(_ text: String) {
         guard stderrIsTerminal else { return }
-        let line = "\r\u{001B}[K\(text)"
-        FileHandle.standardError.write(Data(line.utf8))
+        writeRawErr("\r\u{001B}[K\(sanitize(text))")
     }
 
     /// Clear the progress line and move to a new line.
     static func clearProgress() {
         guard stderrIsTerminal else { return }
-        FileHandle.standardError.write(Data("\r\u{001B}[K".utf8))
+        writeRawErr("\r\u{001B}[K")
     }
 
     // MARK: - Structured Formatting
@@ -229,32 +241,90 @@ enum Terminal {
         write(String(repeating: "-", count: ruleWidth))
     }
 
-    static func keyValue(_ key: String, _ value: String, indent: Int = 2) {
+    /// Print one `Key: value` line. The value is sanitized here, so no caller can
+    /// forget to; styling is passed separately because it would not survive that.
+    static func keyValue(
+        _ key: String, _ value: String, style: [String] = [], indent: Int = 2
+    ) {
         let padding = String(repeating: " ", count: indent)
         let keyPadded = (key + ":").padding(toLength: 14, withPad: " ", startingAt: 0)
-        write("\(padding)\(styled(keyPadded, dim))\(value)")
+        let clean = sanitize(value)
+        let shown = style.isEmpty ? clean : styled(clean, style.joined())
+        write("\(padding)\(styled(keyPadded, dim))\(shown)")
+    }
+
+    /// A key whose value is a list, one entry per line.
+    private static func keyValues(_ key: String, _ values: [String], indent: Int) {
+        guard let first = values.first else { return }
+        keyValue(key, first, indent: indent)
+        for value in values.dropFirst() {
+            write(String(repeating: " ", count: indent + 14) + sanitize(value))
+        }
+    }
+
+    private static func signatureStyle(_ summary: SignatureSummary) -> [String] {
+        switch summary {
+        case .apple, .notarized, .appStore: return [green]
+        case .notarizationUnconfirmed, .signed: return []
+        case .notNotarized, .adHoc: return [yellow]
+        case .unsigned, .untrusted, .modified, .revoked: return [red]
+        case .unverified: return [dim]
+        }
+    }
+
+    /// One line on an item's signature. "Not verified" is its own state, never folded
+    /// into "unsigned", and unknown notarization is never called missing.
+    static func signatureText(_ info: SigningInfo?) -> String {
+        switch SignatureSummary(info) {
+        case .apple: return "Yes (Apple)"
+        case .notarized: return "Yes (notarized)"
+        case .appStore: return "Yes (Mac App Store)"
+        case .notarizationUnconfirmed: return "Yes (notarization not confirmed offline)"
+        case .notNotarized: return "Yes (not notarized)"
+        case .signed: return "Yes"
+        case .adHoc: return "Yes (ad-hoc, no identity)"
+        case .untrusted: return "Untrusted signer"
+        case .modified: return "Broken: modified after signing"
+        case .revoked: return "Revoked"
+        case .unsigned: return "No"
+        case .unverified:
+            guard let info else { return "not verified" }
+            return "not verified (\(info.status.displayName.lowercased()))"
+        }
+    }
+
+    private static func printSignature(_ item: PersistenceItem) {
+        keyValue("Signed", signatureText(item.signingInfo),
+                 style: signatureStyle(item.signatureSummary), indent: 4)
+        if let claimed = item.signingInfo?.claimedTeamIdentifier {
+            keyValue("Claims team", "\(claimed) (unverified)", indent: 4)
+        }
     }
 
     // MARK: - Scan Result Formatting
 
     static func printScanHeader(_ result: ScanResult) {
         write("")
-        write(styled("LaunchAudit v\(appVersion)", bold) + styled(" -- macOS Persistence Auditor", dim))
+        write(styled("LaunchAudit v\(ToolVersion.current)", bold) + styled(" -- macOS Persistence Auditor", dim))
         write(String(repeating: "=", count: ruleWidth))
         write("")
-        keyValue("Host", sanitize(result.hostname))
-        keyValue("OS", sanitize(result.osVersion))
+        keyValue("Host", result.hostname)
+        keyValue("OS", result.osVersion)
         keyValue("Scanned", result.scanDate.formatted(
             .dateTime.year().month().day().hour().minute().second()
         ))
         keyValue("Duration", String(format: "%.1fs", result.scanDuration))
         write("")
+        if result.isPartial {
+            write("  " + styled("PARTIAL SCAN", bold, brightRed)
+                  + " -- stopped before it finished. What is listed is real, but")
+            write("  something missing from this report may still be on this Mac.")
+            write("")
+        }
     }
 
-    static func printRiskSummary(_ result: ScanResult, hideApple: Bool) {
-        let items = hideApple
-            ? result.items.filter { !$0.isVerifiedAppleSoftware }
-            : result.items
+    static func printRiskSummary(_ result: ScanResult) {
+        let items = result.items
 
         let counts: [(RiskLevel, Int)] = RiskLevel.allCases.reversed().map { level in
             (level, items.filter { $0.riskLevel == level }.count)
@@ -263,8 +333,9 @@ enum Terminal {
         let thirdParty = items.filter { !$0.source.isApple }.count
         // "Unsigned" and "could not be verified" are different facts. Conflating
         // them is why the GUI and the CLI reported different totals for one machine.
-        let unsigned = items.filter { $0.signingInfo?.isSigned == false }.count
-        let unverified = items.filter { $0.signingInfo == nil }.count
+        let unsigned = result.unsignedItems.count
+        let failed = result.failedSignatureItems.count
+        let unverified = result.unverifiedItems.count
 
         sectionHeader("RISK SUMMARY")
         write("")
@@ -279,13 +350,15 @@ enum Terminal {
         write("  \(styled("Total:", dim))         \(styled(String(total), bold)) items")
         write("  \(styled("Third-party:", dim))    \(thirdParty)")
         write("  \(styled("Unsigned:", dim))       \(unsigned)")
-        write("  \(styled("Unverified:", dim))     \(unverified)")
+        write("  \(styled("Bad signature:", dim))  \(failed)")
+        write("  \(styled("Not verified:", dim))   \(unverified)")
         write("")
 
         // Coverage. A reader has to know whether "0 items" means clean or blind.
         if result.hasCoverageGaps {
             let blocked = result.categoriesBlockedByPermissions
             write("  " + styled("Coverage:", bold + yellow))
+            if result.isPartial { write("    - the scan was stopped before it finished") }
             if !result.ranAsRoot {
                 write("    - not run as root; re-run with sudo for full coverage")
             }
@@ -293,12 +366,20 @@ enum Terminal {
                 let names = blocked.map(\.displayName).sorted().joined(separator: ", ")
                 write("    - categories needing privileges: \(names)")
             }
+            let incomplete = Set(
+                result.coverageErrors.filter { !$0.isPermissionDenied }.compactMap(\.category)
+            ).subtracting(blocked)
+            if !incomplete.isEmpty {
+                let names = incomplete.map(\.displayName).sorted().joined(separator: ", ")
+                write("    - categories not fully examined: \(names)")
+            }
             if !result.hadAuthoritativeLaunchdState {
                 write("    - launchd override database unreadable; enabled/disabled "
                       + "state comes from each plist and may be wrong")
             }
             if !result.appliedFilters.isEmpty {
-                write("    - filters applied: \(result.appliedFilters.joined(separator: "; "))")
+                write("    - filters applied: "
+                      + sanitize(result.appliedFilters.joined(separator: "; ")))
             }
             write("")
         }
@@ -321,45 +402,19 @@ enum Terminal {
             keyValue("Category", item.category.displayName, indent: 4)
 
             if let config = item.configPath {
-                keyValue("Config", sanitize(config), indent: 4)
+                keyValue("Config", config, indent: 4)
             }
             if let exec = item.executablePath {
-                keyValue("Executable", sanitize(exec), indent: 4)
+                keyValue("Executable", exec, indent: 4)
             }
             if let payload = item.interpretedPayload {
-                keyValue("Runs", sanitize(middleTruncate(payload.displayText, to: 120)), indent: 4)
+                keyValue("Runs", middleTruncate(payload.displayText, to: 120), indent: 4)
             }
-            if let signing = item.signingInfo {
-                let status: String
-                if !signing.isSigned {
-                    status = "No"
-                } else if signing.isAppleSigned {
-                    status = "Yes (Apple)"
-                } else if signing.isNotarized {
-                    status = "Yes (notarized)"
-                } else if signing.isAdHocSigned {
-                    status = "Yes (ad-hoc, no identity)"
-                } else {
-                    status = "Yes (not notarized)"
-                }
-                keyValue("Signed", status, indent: 4)
-            } else {
-                keyValue("Signed", "not verified", indent: 4)
-            }
-            if !item.riskReasons.isEmpty {
-                keyValue("Reasons", sanitize(item.riskReasons[0]), indent: 4)
-                for reason in item.riskReasons.dropFirst() {
-                    write("                  \(sanitize(reason))")
-                }
-            }
+            printSignature(item)
+            keyValues("Reasons", item.riskReasons, indent: 4)
             // Mitigations are shown under their own heading so a Critical item does
             // not appear to list its own reassurances as warnings.
-            if !item.riskMitigations.isEmpty {
-                keyValue("Mitigating", sanitize(item.riskMitigations[0]), indent: 4)
-                for note in item.riskMitigations.dropFirst() {
-                    write("                  \(sanitize(note))")
-                }
-            }
+            keyValues("Mitigating", item.riskMitigations, indent: 4)
             if let guidance = item.category.investigationHint {
                 keyValue("Next step", guidance, indent: 4)
             }
@@ -382,35 +437,25 @@ enum Terminal {
         // Column headers
         let hRisk   = "RISK".padding(toLength: 16, withPad: " ", startingAt: 0)
         let hName   = "NAME".padding(toLength: 32, withPad: " ", startingAt: 0)
-        let hSigned = "SIGNED".padding(toLength: 10, withPad: " ", startingAt: 0)
+        let hSigned = "SIGNED".padding(toLength: 15, withPad: " ", startingAt: 0)
         let hSource = "SOURCE"
         write("  \(styled(hRisk + hName + hSigned + hSource, dim))")
 
         for item in sorted {
             let risk = padded(riskBadge(item.riskLevel), toWidth: 16)
-            let name = sanitize(middleTruncate(item.name, to: 30))
+            let name = middleTruncate(sanitize(item.name), to: 30)
                 .padding(toLength: 32, withPad: " ", startingAt: 0)
-            let signed: String
-            if let info = item.signingInfo {
-                if !info.isSigned {
-                    signed = styled("No", red)
-                } else if info.isAppleSigned {
-                    signed = "Apple"
-                } else if info.isNotarized {
-                    signed = "Notarized"
-                } else if info.isAdHocSigned {
-                    signed = styled("Ad-hoc", yellow)
-                } else {
-                    signed = styled("Signed", yellow)
-                }
-            } else {
-                // Explicitly "not verified", not an ambiguous dash.
-                signed = styled("unverified", dim)
-            }
-            let signedCol = padded(signed, toWidth: 10)
-            let source = sanitize(middleTruncate(item.source.displayName, to: 24))
+            let summary = item.signatureSummary
+            let style = signatureStyle(summary)
+            let signed = style.isEmpty || summary == .apple || summary == .notarized
+                ? summary.title : styled(summary.title, style.joined())
+            let signedCol = padded(signed, toWidth: 15)
+            let source = middleTruncate(sanitize(item.source.displayName), to: 24)
 
             write("  \(risk)\(name)\(signedCol)\(source)")
+        }
+        if sorted.contains(where: { $0.signatureSummary == .notarizationUnconfirmed }) {
+            write(styled("  * notarization could not be confirmed offline", dim))
         }
     }
 
@@ -423,7 +468,7 @@ enum Terminal {
         for err in errors {
             let prefix = err.isPermissionDenied
                 ? styled("[Permission Denied]", yellow)
-                : styled("[Error]", red)
+                : styled(err.lostCoverage ? "[Not Examined]" : "[Error]", red)
             let scope = err.category?.displayName ?? "Scan"
             write("  \(prefix) \(scope): \(sanitize(err.message))")
             if let path = err.path {
@@ -445,49 +490,35 @@ enum Terminal {
         }
 
         if let label = item.label {
-            keyValue("Label", sanitize(label), indent: 4)
+            keyValue("Label", label, indent: 4)
         }
         if let config = item.configPath {
-            keyValue("Config", sanitize(config), indent: 4)
+            keyValue("Config", config, indent: 4)
         }
         if let exec = item.executablePath {
-            keyValue("Executable", sanitize(exec), indent: 4)
+            keyValue("Executable", exec, indent: 4)
         }
         if !item.arguments.isEmpty {
-            keyValue("Arguments", sanitize(item.arguments.joined(separator: " ")), indent: 4)
+            keyValue("Arguments", item.arguments.joined(separator: " "), indent: 4)
         }
         if let payload = item.interpretedPayload {
-            keyValue("Interpreted", sanitize(middleTruncate(payload.displayText, to: 160)),
-                     indent: 4)
+            keyValue("Interpreted", middleTruncate(payload.displayText, to: 160), indent: 4)
         }
 
-        keyValue("Status", item.isEnabled ? "Enabled" : styled("Disabled", dim), indent: 4)
+        keyValue("Status", item.isEnabled ? "Enabled" : "Disabled",
+                 style: item.isEnabled ? [] : [dim], indent: 4)
         keyValue("Run Context", item.runContext.rawValue, indent: 4)
         keyValue("Owner", item.owner.displayName, indent: 4)
 
-        if let signing = item.signingInfo {
-            let signedStr: String
-            if signing.isSigned {
-                if signing.isAppleSigned {
-                    signedStr = styled("Yes (Apple)", green)
-                } else if signing.isNotarized {
-                    signedStr = styled("Yes (notarized)", green)
-                } else if signing.isAdHocSigned {
-                    signedStr = styled("Ad-hoc", yellow)
-                } else {
-                    signedStr = styled("Yes (not notarized)", yellow)
-                }
-            } else {
-                signedStr = styled("No", red)
-            }
-            keyValue("Signed", signedStr, indent: 4)
-
-            if let team = signing.teamIdentifier {
-                keyValue("Team ID", team, indent: 4)
-            }
-            if let bundle = signing.bundleIdentifier {
-                keyValue("Bundle ID", bundle, indent: 4)
-            }
+        printSignature(item)
+        if let notarization = item.signingInfo?.notarization, notarization != .notApplicable {
+            keyValue("Notarized", notarization.displayName, indent: 4)
+        }
+        if let team = item.signingInfo?.teamIdentifier {
+            keyValue("Team ID", team, indent: 4)
+        }
+        if let bundle = item.signingInfo?.bundleIdentifier {
+            keyValue("Bundle ID", bundle, indent: 4)
         }
 
         keyValue("Source", item.source.displayName, indent: 4)
@@ -499,21 +530,15 @@ enum Terminal {
             keyValue("Modified", modified.formatted(.dateTime), indent: 4)
         }
 
-        if !item.riskReasons.isEmpty {
-            keyValue("Reasons", item.riskReasons[0], indent: 4)
-            for reason in item.riskReasons.dropFirst() {
-                write("                  \(reason)")
-            }
-        }
+        keyValues("Reasons", item.riskReasons, indent: 4)
+        keyValues("Mitigating", item.riskMitigations, indent: 4)
         write("")
     }
 
     // MARK: - Quiet Output
 
-    static func printQuiet(_ result: ScanResult, hideApple: Bool) {
-        let items = hideApple
-            ? result.items.filter { !$0.isVerifiedAppleSoftware }
-            : result.items
+    static func printQuiet(_ result: ScanResult) {
+        let items = result.items
 
         let critical = items.filter { $0.riskLevel == .critical }.count
         let high = items.filter { $0.riskLevel == .high }.count
@@ -521,44 +546,28 @@ enum Terminal {
         let low = items.filter { $0.riskLevel == .low }.count
         let info = items.filter { $0.riskLevel == .informational }.count
 
-        // `errors`, `skipped` and `root` are included so a CI job can tell a clean
+        // `errors`, `skipped`, `root` and `partial` are included so a CI job can tell a clean
         // scan from a blind one. Without them a scan that saw nothing looked
         // identical to a scan that found nothing.
-        let denied = result.errors.filter(\.isPermissionDenied)
-        let skipped = Set(denied.compactMap(\.category)).count
+        let skipped = Set(result.coverageErrors.compactMap(\.category)).count
         write(
             "critical=\(critical) high=\(high) medium=\(medium) low=\(low) "
             + "info=\(info) total=\(items.count) "
             + "errors=\(result.errors.count) skipped=\(skipped) "
-            + "root=\(result.ranAsRoot ? 1 : 0)"
+            + "root=\(result.ranAsRoot ? 1 : 0) "
+            // New keys go at the end, for readers that count fields.
+            + "partial=\(result.isPartial ? 1 : 0) unsigned=\(result.unsignedItems.count) "
+            + "badsig=\(result.failedSignatureItems.count) "
+            + "unverified=\(result.unverifiedItems.count)"
         )
     }
 
     // MARK: - Rendered (capturable) table output
 
-    /// Render the full table report into a string.
-    ///
-    /// `-o report.txt` used to print to the terminal and write nothing at all,
-    /// silently, with exit status 0. Rendering to a buffer lets the same output go
-    /// to a file.
-    static func renderTableOutput(
-        _ result: ScanResult,
-        originalResult: ScanResult,
-        verbose: Bool,
-        isRoot: Bool
-    ) -> String {
-        var buffer: [String] = []
-        let previousColor = colorEnabled
-        // A file gets plain text; escape sequences in a saved report are noise.
-        colorEnabled = false
-        capture = { buffer.append($0) }
-        defer {
-            capture = nil
-            colorEnabled = previousColor
-        }
-
+    /// Print the full table report.
+    static func printTableReport(_ result: ScanResult, verbose: Bool) {
         printScanHeader(result)
-        printRiskSummary(result, hideApple: false)
+        printRiskSummary(result)
         printAttentionItems(result.items)
         sectionHeader("ALL ITEMS BY CATEGORY")
         let grouped = Dictionary(grouping: result.items, by: \.category)
@@ -568,7 +577,8 @@ enum Terminal {
                 let countStr = "\(items.count) item\(items.count == 1 ? "" : "s")"
                 let title = "-- \(category.displayName) (\(countStr)) "
                 write("")
-                write(title + String(repeating: "-", count: max(0, ruleWidth - title.count)))
+                write(styled(title, bold)
+                      + String(repeating: "-", count: max(0, ruleWidth - title.count)))
                 write("")
                 for item in items.sorted(by: { $0.riskLevel > $1.riskLevel }) {
                     printItemVerbose(item)
@@ -577,9 +587,26 @@ enum Terminal {
                 printCategoryTable(items, category: category)
             }
         }
-        printErrors(originalResult.errors)
-        printFooter(result, isRoot: isRoot)
+        printErrors(result.errors)
+        printFooter(result)
+    }
 
+    /// Render the full table report into a string.
+    ///
+    /// `-o report.txt` used to print to the terminal and write nothing at all,
+    /// silently, with exit status 0. Rendering to a buffer lets the same output go
+    /// to a file.
+    static func renderTableOutput(_ result: ScanResult, verbose: Bool) -> String {
+        var buffer: [String] = []
+        let previousColor = colorEnabled
+        // A file gets plain text; escape sequences in a saved report are noise.
+        colorEnabled = false
+        capture = { buffer.append($0) }
+        defer {
+            capture = nil
+            colorEnabled = previousColor
+        }
+        printTableReport(result, verbose: verbose)
         return buffer.joined(separator: "\n") + "\n"
     }
 
@@ -633,20 +660,26 @@ enum Terminal {
 
     // MARK: - Footer
 
-    static func printFooter(_ result: ScanResult, isRoot: Bool) {
+    static func printFooter(_ result: ScanResult) {
+        let isRoot = result.ranAsRoot
         write("")
         write(String(repeating: "=", count: ruleWidth))
 
         let total = result.items.count
         let critical = result.items.filter { $0.riskLevel == .critical }.count
         let high = result.items.filter { $0.riskLevel == .high }.count
-        let unsigned = result.items.filter { $0.signingInfo?.isSigned == false }.count
+        let unsigned = result.unsignedItems.count
+        let failed = result.failedSignatureItems.count
 
         var parts: [String] = ["\(total) items"]
         if critical > 0 { parts.append(styled("\(critical) critical", bold, brightRed)) }
         if high > 0 { parts.append(styled("\(high) high", bold, red)) }
         if unsigned > 0 { parts.append(styled("\(unsigned) unsigned", yellow)) }
-        write("  \(styled("Scan complete:", bold)) \(parts.joined(separator: ", "))")
+        if failed > 0 { parts.append(styled("\(failed) with a bad signature", bold, red)) }
+        let title = result.isPartial
+            ? styled("PARTIAL SCAN (stopped early):", bold, brightRed)
+            : styled("Scan complete:", bold)
+        write("  \(title) \(parts.joined(separator: ", "))")
 
         let permErrors = result.errors.filter { $0.isPermissionDenied }.count
         if !isRoot && permErrors > 0 {
@@ -665,9 +698,9 @@ enum Terminal {
     // MARK: - Version
 
     static func printVersion() {
-        write("launchaudit \(appVersion)")
+        write("launchaudit \(ToolVersion.current)")
         write("macOS Persistence Auditor")
-        write(appCopyright)
+        write(ToolVersion.copyright)
     }
 
     // MARK: - Usage / Help
@@ -685,12 +718,16 @@ enum Terminal {
         write("  help              Show this help message")
         write("")
         write("  Run \(styled("launchaudit help <command>", bold)) for command-specific options.")
+        write("  With no arguments, the app opens.")
         write("")
         write(styled("EXIT STATUS:", bold))
         write("  0   Scan completed; nothing met --fail-on")
         write("  1   Usage or I/O error")
         write("  2   Findings met or exceeded --fail-on")
-        write("  3   Scan could not see everything it needed (only with --fail-on)")
+        write("  3   Nothing met --fail-on, but part of the scan is missing: a category")
+        write("      lacked privileges, timed out or failed (only with --fail-on)")
+        write("  130 Interrupted with Ctrl-C; the report covers what was scanned so far")
+        write("      and is marked partial")
         write("")
     }
 
@@ -700,30 +737,39 @@ enum Terminal {
         write("")
         write(styled("OUTPUT OPTIONS:", bold))
         write("  -f, --format <fmt>    Output format: table, json, csv, html (default: table)")
-        write("  -o, --output <path>   Write output to file (format auto-detected from extension)")
+        write("  -o, --output <path>   Write output to file (format auto-detected from extension;")
+        write("                        '-' means standard output)")
         write("  --no-color            Disable colored output (also honors NO_COLOR)")
         write("  --no-progress         Disable progress display")
-        write("  -q, --quiet           Machine-readable summary (key=value pairs)")
+        write("  -q, --quiet           Machine-readable summary (key=value pairs); with -o the")
+        write("                        report still goes to the file")
         write("  --verbose             Show full details for every item")
         write("")
         write(styled("FILTER OPTIONS:", bold))
         write("  --hide-apple          Hide Apple system items (default)")
         write("  --show-apple          Include Apple system items")
         write("  --min-risk <level>    Minimum risk: informational, low, medium, high, critical")
-        write("  --unsigned-only       Show only unsigned items")
+        write("  --unsigned-only       Show only items without a valid signature: unsigned, or")
+        write("                        modified, revoked or untrusted. Items that could not be")
+        write("                        checked are counted in a warning, not listed")
         write("  --third-party         Show only third-party items")
         write("  -s, --search <query>  Filter items by text search")
         write("  --category <id>       Only scan a specific category (repeatable)")
         write("  --group <name>        Only scan categories in a group (repeatable)")
         write("")
         write(styled("AUTOMATION:", bold))
-        write("  --fail-on <level>     Exit 2 when any item is at or above this level")
+        write("  --fail-on <level>     Exit 2 when any item is at or above this level. Judges every")
+        write("                        item in the selected categories; --min-risk, --search,")
+        write("                        --unsigned-only and --third-party only change what is shown")
         write("")
         write(styled("EXIT STATUS:", bold))
         write("  0   Scan completed; nothing met --fail-on")
         write("  1   Usage or I/O error")
         write("  2   Findings met or exceeded --fail-on")
-        write("  3   Scan lacked privileges to see everything (only with --fail-on)")
+        write("  3   Nothing met --fail-on, but part of the scan is missing: a category")
+        write("      lacked privileges, timed out or failed (only with --fail-on)")
+        write("  130 Interrupted with Ctrl-C; the report covers what was scanned so far")
+        write("      and is marked partial")
         write("")
         write(styled("EXAMPLES:", bold))
         write("  launchaudit scan")
@@ -744,6 +790,9 @@ enum Terminal {
         write("  -f, --format <fmt>    Output format: table, json, csv, html (default: table)")
         write("  -o, --output <path>   Write to file (format auto-detected from extension)")
         write("")
+        write("  The filter, --quiet, --verbose and --fail-on options of 'scan' work here too.")
+        write("  Apple items in the saved report are kept unless --hide-apple is given.")
+        write("")
         write(styled("DESCRIPTION:", bold))
         write("  Convert a previously saved JSON scan result to another format.")
         write("  Use this to generate HTML reports or CSV exports from saved scans.")
@@ -751,6 +800,7 @@ enum Terminal {
         write(styled("EXAMPLES:", bold))
         write("  launchaudit export scan.json --format html -o report.html")
         write("  launchaudit export scan.json --format csv")
+        write("  launchaudit export scan.json --min-risk high -o high.csv")
         write("")
     }
 

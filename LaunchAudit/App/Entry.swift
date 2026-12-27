@@ -4,16 +4,27 @@ import SwiftUI
 @main
 enum AppEntry {
     static func main() {
-        // Filter out system/Xcode-injected arguments (e.g., -NSDocumentRevisionsDebugMode YES)
-        let cliArgs = filterSystemArguments(Array(CommandLine.arguments.dropFirst()))
-
-        if cliArgs.isEmpty {
-            // No CLI arguments → launch the GUI synchronously.
+        let cliArgs: [String]
+        switch LaunchMode.detect(
+            arguments: Array(CommandLine.arguments.dropFirst()),
+            canShowGUI: hasGUISession()
+        ) {
+        case .gui:
             // SwiftUI's App.main() must be called from a synchronous main()
             // so it can own the run loop via NSApplication.run().
             LaunchAuditApp.main()
             return
+        case .usage:
+            reserveStandardDescriptors()
+            Terminal.withStderrOutput { Terminal.printUsage() }
+            Terminal.writeErr("No graphical session is available, so the app cannot open here.")
+            Terminal.writeErr("To scan from this shell, run: launchaudit scan")
+            Self.exitCLI(1)
+        case .cli(let arguments):
+            cliArgs = arguments
         }
+
+        reserveStandardDescriptors()
 
         // CLI mode → schedule async work, then keep the main thread alive
         // so @MainActor tasks (ScanCoordinator) can execute.
@@ -49,40 +60,82 @@ enum AppEntry {
     /// buffer when we exit, the shell inherits them as garbled text.
     ///
     /// Two-part fix:
-    /// 1. Drain stdin to discard any DA1 responses already in the buffer
-    ///    (from framework init at startup).
+    /// 1. Discard the terminal's unread input, which holds any DA1 responses
+    ///    from framework init at startup.
     /// 2. Use `_exit` instead of `exit` to skip `atexit` handlers that
     ///    would send additional queries during teardown.
+    ///
+    /// Only a terminal is touched, and never by reading: draining a pipe or file
+    /// consumed input belonging to the calling script (`while read host; do
+    /// launchaudit …; done < hosts` ran once), and the O_NONBLOCK it needed stayed
+    /// set on a file description shared with the parent shell.
     private static func exitCLI(_ code: Int32) -> Never {
         fflush(stdout)
         fflush(stderr)
 
-        // Drain any pending terminal responses from stdin.
-        let flags = fcntl(STDIN_FILENO, F_GETFL)
-        if flags != -1 {
-            _ = fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK)
-            var buf = [UInt8](repeating: 0, count: 1024)
-            while Darwin.read(STDIN_FILENO, &buf, buf.count) > 0 {}
+        // Flushing from a background job would stop it with SIGTTOU.
+        if isatty(STDIN_FILENO) != 0, tcgetpgrp(STDIN_FILENO) == getpgrp() {
+            tcflush(STDIN_FILENO, TCIFLUSH)
         }
-        tcflush(STDIN_FILENO, TCIFLUSH)
 
         Darwin._exit(code)
     }
 
-    /// Strip arguments injected by Xcode or the system (e.g., `-NSDocumentRevisionsDebugMode YES`).
-    /// These arrive as `-Key value` pairs where Key starts with an uppercase prefix.
-    private static func filterSystemArguments(_ args: [String]) -> [String] {
-        var filtered: [String] = []
-        var i = 0
-        while i < args.count {
-            let arg = args[i]
-            if arg.hasPrefix("-NS") || arg.hasPrefix("-Apple") || arg.hasPrefix("-com.apple.") {
-                i += 2 // skip key + value
+    /// Point any closed standard descriptor at /dev/null.
+    ///
+    /// With `2>&-` the next file opened — possibly the report — would become
+    /// descriptor 2 and receive every diagnostic.
+    private static func reserveStandardDescriptors() {
+        for fd in STDIN_FILENO...STDERR_FILENO where fcntl(fd, F_GETFD) == -1 {
+            _ = open("/dev/null", O_RDWR)
+        }
+    }
+
+    /// Whether a window could be shown: not over SSH, and attached to a
+    /// WindowServer session (which also covers `sudo` over SSH, where the
+    /// environment has been cleared).
+    private static func hasGUISession() -> Bool {
+        let environment = ProcessInfo.processInfo.environment
+        // The test host has to start as an app wherever the tests are run.
+        if environment["XCTestConfigurationFilePath"] != nil { return true }
+        if environment["SSH_CONNECTION"] != nil || environment["SSH_TTY"] != nil {
+            return false
+        }
+        return CGSessionCopyCurrentDictionary() != nil
+    }
+}
+
+/// What a set of command-line arguments asks for.
+enum LaunchMode: Equatable {
+    case gui
+    case cli([String])
+    /// No arguments, but nowhere to show a window either.
+    case usage
+
+    static func detect(arguments: [String], canShowGUI: Bool) -> LaunchMode {
+        let remaining = removingSystemArguments(arguments)
+        if !remaining.isEmpty { return .cli(remaining) }
+        return canShowGUI ? .gui : .usage
+    }
+
+    /// Drop arguments injected by Xcode, AppKit or LaunchServices.
+    ///
+    /// Defaults arrive as `-Key value` pairs (`-NSDocumentRevisionsDebugMode YES`,
+    /// `-AppleLanguages (en)`); the process serial number is a single `-psn_0_1234`.
+    static func removingSystemArguments(_ arguments: [String]) -> [String] {
+        var remaining: [String] = []
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            index += 1
+            if argument.hasPrefix("-psn_") { continue }
+            if ["-NS", "-Apple", "-com.apple."].contains(where: argument.hasPrefix) {
+                // Skip the value too, unless it is missing and an option follows.
+                if index < arguments.count, !arguments[index].hasPrefix("-") { index += 1 }
                 continue
             }
-            filtered.append(arg)
-            i += 1
+            remaining.append(argument)
         }
-        return filtered
+        return remaining
     }
 }

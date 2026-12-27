@@ -78,6 +78,23 @@ final class ExporterTests: XCTestCase {
         XCTAssertEqual(CSVExporter().escapeCSV("a\rb"), "\"a\rb\"")
     }
 
+    func testCSVQuotesOnScalarsNotGraphemes() {
+        let exporter = CSVExporter()
+        // A combining mark merges with the delimiter into one Character, and CRLF is
+        // one Character too; neither compares equal to the plain delimiter.
+        XCTAssertEqual(Array(exporter.escapeCSV("a\"\u{301}b").unicodeScalars),
+                       Array("\"a\"\"\u{301}b\"".unicodeScalars))
+        XCTAssertEqual(Array(exporter.escapeCSV("a,\u{301}b").unicodeScalars),
+                       Array("\"a,\u{301}b\"".unicodeScalars))
+        XCTAssertEqual(Array(exporter.escapeCSV("a\r\nb").unicodeScalars),
+                       Array("\"a\r\nb\"".unicodeScalars))
+        // The formula guard looks at the first scalar.
+        XCTAssertEqual(Array(exporter.escapeCSV("=\u{301}1+1").unicodeScalars),
+                       Array("'=\u{301}1+1".unicodeScalars))
+        XCTAssertEqual(exporter.escapeCSV("\r\nx"), "\"'\r\nx\"")
+        XCTAssertEqual(exporter.escapeCSV("plain"), "plain")
+    }
+
     func testCSVHeaderAndRowArityMatch() {
         let csv = CSVExporter().export(result(items: [item(name: "one")]))
         let lines = csv.components(separatedBy: "\n").filter { !$0.isEmpty }
@@ -125,9 +142,28 @@ final class ExporterTests: XCTestCase {
     }
 
     func testHTMLEscapesQuotesAndAmpersands() {
-        let html = HTMLExporter().export(result(items: [item(name: "a & b \"c\" 'd'")]))
-        XCTAssertTrue(html.contains("&amp;"))
-        XCTAssertTrue(html.contains("&quot;") || html.contains("&#39;"))
+        let html = HTMLExporter().export(result(items: [item(name: "a & b \"c\" 'd' `e`")]))
+        XCTAssertTrue(html.contains(
+            "<div class=\"name\">a &amp; b &quot;c&quot; &#39;d&#39; &#96;e&#96;</div>"
+        ))
+        XCTAssertEqual(HTMLExporter().escapeHTML("&lt;"), "&amp;lt;")
+    }
+
+    func testHTMLEscapesOnScalarsNotGraphemes() {
+        // Swift sees `"` + U+0301 as one Character that is not `"`; a browser sees a
+        // closing quote. This label hid its own row.
+        let payload = "evil\"\u{301} style=display:none data-x="
+        XCTAssertFalse(HTMLExporter().escapeHTML(payload).unicodeScalars.contains("\""))
+        for scalar in "&<>\"'`".unicodeScalars {
+            let escaped = HTMLExporter().escapeHTML("\(scalar)\u{301}")
+            XCTAssertTrue(escaped.utf8.starts(with: "&".utf8) && escaped.utf8.contains(59))
+            XCTAssertFalse(escaped.unicodeScalars.dropFirst().contains(scalar))
+        }
+
+        let html = HTMLExporter().export(result(items: [
+            item(name: payload, path: payload, reasons: [payload]),
+        ]))
+        XCTAssertNil(html.range(of: "evil\"", options: .literal))
     }
 
     func testHTMLIncludesProvenanceAndCoverage() {
@@ -146,11 +182,19 @@ final class ExporterTests: XCTestCase {
                       "permission errors must appear in the report, not just the terminal")
     }
 
-    func testHTMLCategoryTablesAreOpenForPrinting() {
-        let html = HTMLExporter().export(result(items: [item(name: "x")]))
-        // Collapsed <details> printed as a PDF loses the whole body.
-        XCTAssertFalse(html.contains("<details>"),
-                       "category sections must be open so print-to-PDF keeps them")
+    func testHTMLShowsEveryItemWithoutScripts() {
+        // A printout, or a reader without scripts, has to get the whole table: no
+        // item row starts hidden, and the controls that need the script do.
+        let html = HTMLExporter().export(result(items: [item(name: "x"), item(name: "y")]))
+        let rows = html.components(separatedBy: "<tr class=\"item\"").dropFirst()
+        XCTAssertEqual(rows.count, 2)
+        for row in rows {
+            let tag = row.prefix { $0 != ">" }
+            XCTAssertFalse(tag.contains("hidden"))
+            XCTAssertFalse(tag.contains("style="))
+        }
+        XCTAssertTrue(html.contains("id=\"filters\" hidden"))
+        XCTAssertTrue(html.contains(".filters { display: none !important; }"))
     }
 
     /// The filter script is the only script, admitted by a per-report nonce.
@@ -197,6 +241,15 @@ final class ExporterTests: XCTestCase {
         XCTAssertEqual(decoded.items[0].riskLevel, .high)
         XCTAssertEqual(decoded.hostname, "test-host")
         XCTAssertEqual(decoded.schemaVersion, ScanResult.currentSchemaVersion)
+    }
+
+    func testJSONEscapesQuotesFollowedByCombiningMarks() throws {
+        let name = "a\"\u{301}\r\nb\\\u{301}"
+        let data = try JSONExporter().export(result(items: [item(name: name)]))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let items = try XCTUnwrap(json["items"] as? [[String: Any]])
+        XCTAssertEqual((items[0]["name"] as? String).map { Array($0.unicodeScalars) },
+                       Array(name.unicodeScalars))
     }
 
     func testJSONCarriesStableIdentityForDiffing() throws {
@@ -270,5 +323,62 @@ final class ExporterTests: XCTestCase {
         XCTAssertEqual(decoded.items.count, 1)
         XCTAssertEqual(decoded.items[0].riskMitigations, [])
         XCTAssertFalse(decoded.ranAsRoot)
+    }
+
+    // MARK: - Signature state, partial scans, stable output
+
+    func testExportsNameUnverifiedPartialAndClaimedStates() {
+        var offline = item(name: "offline")
+        offline.signingInfo = SigningInfo(isSigned: true, teamIdentifier: "T",
+                                          notarization: .unknownOffline)
+        var unreadable = item(name: "unreadable")
+        unreadable.signingInfo = .failure(.unreadable)
+        var claimed = item(name: "claimed")
+        claimed.signingInfo = SigningInfo(isSigned: true, isAdHocSigned: true,
+                                          claimedTeamIdentifier: "FAKE")
+        let scan = ScanResult(items: [offline, unreadable, claimed], errors: [],
+                              scanDuration: 1, isPartial: true)
+
+        let lines = CSVExporter().export(scan).components(separatedBy: "\r\n")
+        XCTAssertTrue(lines[0].hasSuffix("Created,Modified,Signature Status,Notarization Status,"
+            + "Claimed Team ID (unverified),Partial Scan"))
+        XCTAssertTrue(lines[1].hasSuffix("Valid,Not confirmed offline,,Yes"))
+        XCTAssertTrue(lines[2].contains(",Not verified,"))
+        XCTAssertTrue(lines[2].hasSuffix("Could not be read,Not applicable,,Yes"))
+        XCTAssertTrue(lines[3].hasSuffix("Ad-hoc,Not applicable,FAKE,Yes")
+            || lines[3].hasSuffix("Ad-hoc,No,FAKE,Yes"))
+
+        let html = HTMLExporter().export(scan)
+        XCTAssertTrue(html.contains("<strong>Partial scan.</strong>"))
+        XCTAssertTrue(html.contains("Notarization not confirmed offline"))
+        XCTAssertTrue(html.contains("Claims team FAKE (unverified)"))
+        XCTAssertTrue(html.contains("data-signature=\"unverified\""))
+        XCTAssertFalse(html.contains("data-signature=\"unsigned\""))
+        XCTAssertFalse(HTMLExporter().export(result(items: [])).contains("Partial scan."))
+    }
+
+    func testJSONListsCategoriesInAStableOrder() throws {
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: JSONExporter().export(result(items: []))
+        ) as? [String: Any])
+        let categories = try XCTUnwrap(object["scannedCategories"] as? [String])
+        XCTAssertEqual(categories.count, PersistenceCategory.allCases.count)
+        XCTAssertEqual(categories, categories.sorted())
+        XCTAssertEqual(object["schemaVersion"] as? Int, 3)
+    }
+
+    func testCoverageFlagRoundTripsAndIsInferredForOldReports() throws {
+        let error = ScanError(category: .cronJobs, path: "/x", message: "m", lostCoverage: false)
+        let data = try JSONEncoder().encode(error)
+        XCTAssertEqual(try JSONDecoder().decode(ScanError.self, from: data), error)
+
+        func old(_ json: String) throws -> Bool {
+            try JSONDecoder().decode(ScanError.self, from: Data(json.utf8)).lostCoverage
+        }
+        XCTAssertFalse(try old(#"{"message":"bad","path":"/a/x.plist"}"#))
+        XCTAssertTrue(try old(#"{"message":"bad","path":"/a/x.plist","isPermissionDenied":true}"#))
+        XCTAssertTrue(try old(#"{"message":"Refused to read","path":"/a/x.plist"}"#))
+        XCTAssertTrue(try old(#"{"message":"bad","path":"/Library/LaunchAgents"}"#))
+        XCTAssertTrue(try old(#"{"message":"Timed out"}"#))
     }
 }

@@ -40,11 +40,10 @@ public struct RiskAnalyzer: Sendable {
                 // not Apple's software.
                 return item.isInterpreterFronted ? .unknown : .apple
             }
-            if let name = extractDeveloperName(from: signing) {
-                return .thirdParty(name)
-            }
+            // A name only counts when Apple issued the certificate it is on. Anyone can
+            // make a certificate that says "Developer ID Application: Zoom".
             if let team = signing.teamIdentifier {
-                return .thirdParty(team)
+                return .thirdParty(extractDeveloperName(from: signing) ?? team)
             }
             return .unknown
         }
@@ -53,13 +52,6 @@ public struct RiskAnalyzer: Sendable {
         // Apple's by construction — SIP protects it and there is no separate
         // executable to check.
         if let config = item.configPath, PathUtilities.isAppleOwnedPath(config) {
-            return .apple
-        }
-
-        // Keep an explicit `.apple` a scanner set from a protected path, but never
-        // upgrade `.unknown` to `.apple` on the strength of a label alone.
-        if case .apple = item.source, item.signingInfo == nil,
-           let config = item.configPath, PathUtilities.isAppleOwnedPath(config) {
             return .apple
         }
 

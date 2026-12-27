@@ -18,21 +18,22 @@ enum SidebarSelection: Hashable {
 }
 
 struct SidebarView: View {
-    @EnvironmentObject var viewModel: ScanViewModel
-    @Binding var selection: SidebarSelection?
+    @Environment(ScanViewModel.self) private var viewModel
 
     var body: some View {
-        List(selection: $selection) {
+        @Bindable var viewModel = viewModel
+        List(selection: $viewModel.sidebarSelection) {
             Label("Dashboard", systemImage: "gauge.with.dots.needle.33percent")
                 .tag(SidebarSelection.dashboard)
 
             Label("All Items", systemImage: "list.bullet.rectangle")
                 .badge(viewModel.filteredItems.count)
                 .tag(SidebarSelection.allItems)
-                .accessibilityLabel("All items, \(viewModel.filteredItems.count) items")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("All Items, \(countText(viewModel.filteredItems.count))")
 
             ForEach(CategoryGroup.allCases) { group in
-                let categories = visibleCategories(in: group)
+                let categories = viewModel.visibleCategories(in: group)
                 // Hide a whole section when nothing in it survives the filter.
                 if !categories.isEmpty {
                     Section(group.rawValue) {
@@ -45,70 +46,45 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            if hasHiddenCategories {
+        .edgeBar(.bottom) {
+            if viewModel.hiddenCategoryCount > 0 {
                 hiddenCategoriesFooter
             }
         }
     }
 
-    /// Categories to show in a group.
-    ///
-    /// `hideEmptyCategories` was declared on the view model and never read
-    /// anywhere, which is why two-thirds of the sidebar was rows reading `0` and
-    /// the categories that actually found something were buried among them.
-    private func visibleCategories(in group: CategoryGroup) -> [PersistenceCategory] {
-        guard viewModel.hideEmptyCategories, viewModel.lastResult != nil else {
-            return group.categories
-        }
-        return group.categories.filter { category in
-            viewModel.itemCount(for: category) > 0
-                // Never hide a category the user is currently looking at.
-                || selection == .category(category)
-        }
-    }
-
-    private var hasHiddenCategories: Bool {
-        guard viewModel.hideEmptyCategories, viewModel.lastResult != nil else { return false }
-        return CategoryGroup.allCases.contains { group in
-            visibleCategories(in: group).count < group.categories.count
-        }
-    }
-
     private var hiddenCategoriesFooter: some View {
-        let total = PersistenceCategory.allCases.count
-        let shown = CategoryGroup.allCases.reduce(0) { $0 + visibleCategories(in: $1).count }
-        return Button {
-            viewModel.hideEmptyCategories = false
-        } label: {
-            Label(
-                "^[\(total - shown) empty category](inflect: true) hidden",
-                systemImage: "eye.slash"
-            )
-            .font(.caption)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        BarStrip(dividerEdge: .top) {
+            Button {
+                viewModel.hideEmptyCategories = false
+            } label: {
+                Label(
+                    "^[\(viewModel.hiddenCategoryCount) category](inflect: true) with nothing to show",
+                    systemImage: "eye.slash"
+                )
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Show every category. Those that could not be scanned are never hidden.")
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
-        .help("Show every category, including those with no results")
     }
 
     private func categoryRow(_ category: PersistenceCategory) -> some View {
         let count = viewModel.itemCount(for: category)
         let maxRisk = viewModel.highestRisk(for: category)
-        let isBlocked = viewModel.isCoverageBlocked(for: category)
+        let coverage = viewModel.coverage(for: category)
 
         return Label {
             HStack(spacing: 4) {
                 Text(category.displayName)
                     .lineLimit(1)
-                if isBlocked {
+                if coverage != .complete {
                     // A zero that means "could not look" must not read like a zero
                     // that means "clean".
-                    Image(systemName: "lock.fill")
+                    Image(systemName: coverage.sfSymbol)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
@@ -122,28 +98,21 @@ struct SidebarView: View {
         } icon: {
             Image(systemName: category.sfSymbol)
         }
-        // The native sidebar count: right-aligned, correctly announced, and styled
-        // automatically in the selected row.
+        // The native sidebar count: right-aligned and styled automatically in the
+        // selected row.
         .badge(count)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel(category, count: count,
-                                               risk: maxRisk, blocked: isBlocked))
+        .accessibilityLabel(
+            [
+                "\(category.displayName), \(countText(count))",
+                maxRisk.flatMap { $0 >= .medium ? "highest risk \($0.displayName)" : nil },
+                coverage.accessibilityDescription,
+            ].compactMap { $0 }.joined(separator: ", ")
+        )
         .help(category.description)
     }
 
-    private func accessibilityLabel(
-        _ category: PersistenceCategory,
-        count: Int,
-        risk: RiskLevel?,
-        blocked: Bool
-    ) -> String {
-        var parts = ["\(category.displayName), \(count) items"]
-        if let risk, risk >= .medium {
-            parts.append("highest risk \(risk.displayName)")
-        }
-        if blocked {
-            parts.append("coverage incomplete, needs privileges")
-        }
-        return parts.joined(separator: ", ")
+    private func countText(_ count: Int) -> String {
+        count == 1 ? "1 item" : "\(count) items"
     }
 }

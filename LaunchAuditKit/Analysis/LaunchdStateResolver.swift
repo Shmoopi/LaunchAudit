@@ -1,5 +1,29 @@
 import Foundation
 
+/// The launchd domain a job is loaded into, which decides where its
+/// enable/disable override is recorded.
+///
+/// This is not the same as who owns the plist: an agent in `/Library/LaunchAgents`
+/// is installed system-wide but runs in, and is disabled for, each user's session.
+public enum LaunchdDomain: Hashable, Sendable {
+    /// LaunchDaemons. Overrides live in `disabled.plist`.
+    case system
+    /// An agent in one user's `~/Library/LaunchAgents`.
+    case user(String)
+    /// An agent in `/Library/LaunchAgents` or `/System/Library/LaunchAgents`,
+    /// loaded for every user who logs in.
+    case everyUser
+
+    /// The domain launchd uses for a job found in a given scanner category.
+    public init(category: PersistenceCategory, owner: ItemOwner) {
+        switch (category, owner) {
+        case (_, .user(let name)): self = .user(name)
+        case (.launchAgents, .system): self = .everyUser
+        case (_, .system): self = .system
+        }
+    }
+}
+
 /// Resolves whether launchd will actually run a job.
 ///
 /// The `Disabled` key inside a launchd plist has not been authoritative since
@@ -12,23 +36,45 @@ import Foundation
 ///   disabled.
 /// - **Noise.** Jobs the user deliberately disabled are reported as enabled.
 ///
-/// The override database is root-readable only. Without privileges the plist key
-/// is the best available answer, so it is used — but a disagreement between the
-/// two is surfaced as a finding, because that is exactly the evasion signal.
+/// The database is `/var/db/com.apple.xpc.launchd`: `disabled.plist` for the
+/// system domain and `disabled.<uid>.plist` for each user. Only root can write
+/// these files, but they are world-readable on current macOS, so an unprivileged
+/// scan gets real answers too. Should a file be unreadable, the plist key is used
+/// and `hasAuthoritativeState` says so. A disagreement between the two is
+/// surfaced as a finding, because that is exactly the evasion signal.
 public final class LaunchdStateResolver: @unchecked Sendable {
 
     public static let shared = LaunchdStateResolver()
 
+    /// An account whose sessions the scan covers.
+    struct Account: Equatable, Sendable {
+        let name: String
+        let uid: uid_t
+    }
+
+    private struct Overrides {
+        var values: [String: Bool] = [:]
+        /// False when the file exists but could not be read.
+        var isReadable = true
+    }
+
     private let lock = NSLock()
     private var loaded = false
-    private var systemOverrides: [String: Bool] = [:]
-    private var userOverrides: [String: Bool] = [:]
-    /// True when the override database was readable, i.e. the answers are real.
-    private var authoritative = false
+    private var system = Overrides()
+    private var users: [String: Overrides] = [:]
 
-    private static let databaseDirectory = "/var/db/com.apple.xpc.launchd"
+    private let databaseDirectory: String
+    private let accounts: @Sendable () -> [Account]
 
-    public init() {}
+    public convenience init() {
+        self.init(databaseDirectory: "/var/db/com.apple.xpc.launchd",
+                  accounts: Self.scannedAccounts)
+    }
+
+    init(databaseDirectory: String, accounts: @escaping @Sendable () -> [Account]) {
+        self.databaseDirectory = databaseDirectory
+        self.accounts = accounts
+    }
 
     public struct State: Sendable {
         public let isEnabled: Bool
@@ -36,102 +82,108 @@ public final class LaunchdStateResolver: @unchecked Sendable {
         public let note: String?
     }
 
+    /// Discard what was read, so the next query sees launchd's current state.
+    /// Called at the start of each scan; the shared instance outlives them all.
+    public func reload() {
+        lock.lock()
+        loaded = false
+        lock.unlock()
+    }
+
     /// Whether launchd will run this job.
     public func isEnabled(
         label: String?,
         plistDisabledKey: Bool,
-        owner: ItemOwner
+        domain: LaunchdDomain
     ) -> State {
         let plistSaysEnabled = !plistDisabledKey
-        guard let label else { return State(isEnabled: plistSaysEnabled, note: nil) }
+        let fallback = State(isEnabled: plistSaysEnabled, note: nil)
+        guard let label else { return fallback }
 
-        load()
+        let (system, users) = snapshot()
 
-        lock.lock()
-        let hasAuthority = authoritative
-        let override: Bool? = {
-            switch owner {
-            case .system: return systemOverrides[label]
-            case .user: return userOverrides[label] ?? systemOverrides[label]
+        switch domain {
+        case .system:
+            return Self.state(label: label, plistSaysEnabled: plistSaysEnabled, in: system)
+
+        case .user(let name):
+            guard let overrides = users[name] else { return fallback }
+            return Self.state(label: label, plistSaysEnabled: plistSaysEnabled, in: overrides)
+
+        case .everyUser:
+            let states = users.sorted { $0.key < $1.key }.map {
+                (user: $0.key, state: Self.state(
+                    label: label, plistSaysEnabled: plistSaysEnabled, in: $0.value
+                ))
             }
-        }()
-        lock.unlock()
-
-        guard hasAuthority else {
-            return State(isEnabled: plistSaysEnabled, note: nil)
+            guard let first = states.first else { return fallback }
+            let enabled = states.filter { $0.state.isEnabled }
+            // Same answer for everyone.
+            if enabled.isEmpty || enabled.count == states.count { return first.state }
+            let disabledFor = states.filter { !$0.state.isEnabled }.map(\.user)
+            return State(
+                isEnabled: true,
+                note: "Disabled for \(disabledFor.joined(separator: ", ")) but still runs for "
+                    + enabled.map(\.user).joined(separator: ", ")
+            )
         }
+    }
 
-        guard let disabledByOverride = override else {
+    private static func state(
+        label: String, plistSaysEnabled: Bool, in overrides: Overrides
+    ) -> State {
+        guard overrides.isReadable, let isDisabled = overrides.values[label] else {
             // No override recorded: the plist key is what launchd used.
             return State(isEnabled: plistSaysEnabled, note: nil)
         }
-
-        let effectivelyEnabled = !disabledByOverride
-        guard effectivelyEnabled != plistSaysEnabled else {
-            return State(isEnabled: effectivelyEnabled, note: nil)
-        }
+        let isEnabled = !isDisabled
+        guard isEnabled != plistSaysEnabled else { return State(isEnabled: isEnabled, note: nil) }
 
         // Disagreement. The override wins, and the mismatch is worth reporting.
-        let note = effectivelyEnabled
+        return State(isEnabled: isEnabled, note: isEnabled
             ? "Plist is marked Disabled but launchd has it enabled — the file "
                 + "understates what will run"
-            : "Enabled in its plist but disabled via launchctl override"
-        return State(isEnabled: effectivelyEnabled, note: note)
+            : "Enabled in its plist but disabled via launchctl override")
     }
 
     /// True when the override database could be read, so `isEnabled` reflects
     /// launchd's real state rather than the plist key.
     public var hasAuthoritativeState: Bool {
-        load()
+        let (system, users) = snapshot()
+        return system.isReadable && users.values.allSatisfy(\.isReadable)
+    }
+
+    private func snapshot() -> (Overrides, [String: Overrides]) {
         lock.lock()
         defer { lock.unlock() }
-        return authoritative
+        if !loaded {
+            system = read("disabled.plist", isRequired: true)
+            users = Dictionary(
+                accounts().map { ($0.name, read("disabled.\($0.uid).plist", isRequired: false)) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            loaded = true
+        }
+        return (system, users)
     }
 
-    private func load() {
-        lock.lock()
-        if loaded {
-            lock.unlock()
-            return
+    /// A user's file is created the first time something is overridden, so its
+    /// absence means "no overrides" rather than "unknown".
+    private func read(_ name: String, isRequired: Bool) -> Overrides {
+        let path = (databaseDirectory as NSString).appendingPathComponent(name)
+        if let dict = try? PlistParser().parse(at: path) {
+            return Overrides(values: dict.compactMapValues { $0 as? Bool })
         }
-        loaded = true
-        lock.unlock()
-
-        let parser = PlistParser()
-        var system: [String: Bool] = [:]
-        var user: [String: Bool] = [:]
-        var readAny = false
-
-        let systemPath = (Self.databaseDirectory as NSString)
-            .appendingPathComponent("disabled.plist")
-        if let dict = try? parser.parse(at: systemPath) {
-            system = dict.compactMapValues { $0 as? Bool }
-            readAny = true
-        }
-
-        // Per-user overrides live in disabled.<uid>.plist.
-        let uid = getuid() == 0 ? Self.consoleUserID() : getuid()
-        if let uid {
-            let userPath = (Self.databaseDirectory as NSString)
-                .appendingPathComponent("disabled.\(uid).plist")
-            if let dict = try? parser.parse(at: userPath) {
-                user = dict.compactMapValues { $0 as? Bool }
-                readAny = true
-            }
-        }
-
-        lock.lock()
-        systemOverrides = system
-        userOverrides = user
-        authoritative = readAny
-        lock.unlock()
+        return Overrides(isReadable: !isRequired && !PathUtilities.exists(path)
+            && PathUtilities.isDirectory(databaseDirectory))
     }
 
-    /// UID of the logged-in console user, so a root scan reads the right
-    /// per-user override file rather than root's.
-    private static func consoleUserID() -> uid_t? {
-        var st = stat()
-        guard stat("/dev/console", &st) == 0 else { return nil }
-        return st.st_uid
+    /// The same accounts whose home directories are scanned: the invoking user, or
+    /// every real account when running as root.
+    private static let scannedAccounts: @Sendable () -> [Account] = {
+        PathUtilities.scannableHomeDirectories().compactMap { entry in
+            guard let record = getpwnam(entry.user) else { return nil }
+            return Account(name: entry.user, uid: record.pointee.pw_uid)
+        }
     }
 }

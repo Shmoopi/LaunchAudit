@@ -1,10 +1,16 @@
 name: Update Homebrew Cask
 
 on:
-  release:
-    types: [published]
-  # Lets a cask that missed its release (for example one published as a draft) be
-  # regenerated without cutting a new version.
+  # Called by release.yml once the release exists. There is no `release: published`
+  # trigger because it would never fire: events caused by GITHUB_TOKEN, which creates
+  # the release, do not start workflows.
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to sync the cask to (e.g. v1.2.0)"
+        required: true
+        type: string
+  # Lets a cask that missed its release be regenerated without cutting a new version.
   workflow_dispatch:
     inputs:
       tag:
@@ -15,19 +21,22 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: update-cask
+
 jobs:
   update-cask:
     name: Update Cask Formula
-    runs-on: macos-15
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: macos-26
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
 
-      # Event data is passed through `env`, never interpolated into the script.
+      # Input is passed through `env`, never interpolated into the script.
       #
       # `${{ }}` is expanded by the runner *before* bash sees the line, so a tag
       # containing `$(...)`, backticks or `;` used to execute in this job — and a
@@ -36,7 +45,7 @@ jobs:
       - name: Resolve and validate tag
         id: release
         env:
-          RAW_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          RAW_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

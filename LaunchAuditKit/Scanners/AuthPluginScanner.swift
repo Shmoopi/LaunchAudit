@@ -43,7 +43,16 @@ public struct AuthPluginScanner: PersistenceScanner {
                 "/usr/bin/security",
                 arguments: ["authorizationdb", "read", rule],
                 timeout: 5
-            ) else { continue }
+            ) else {
+                outcome.errors.append(ScanError(
+                    category: category,
+                    message: "Could not read the authorization rule \(rule), so plug-ins it "
+                        + "loads at login were not identified",
+                    isPermissionDenied: false,
+                    lostCoverage: true
+                ))
+                continue
+            }
 
             for mechanism in Self.parseMechanisms(output) {
                 guard let plugin = Self.pluginName(from: mechanism) else { continue }

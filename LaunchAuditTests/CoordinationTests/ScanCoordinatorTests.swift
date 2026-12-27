@@ -58,10 +58,32 @@ final class ScanCoordinatorTests: XCTestCase {
         func scan() async throws -> ScanOutcome { throw Boom() }
     }
 
+    /// Depends on neither the network, the machine's name nor its software.
+    private func makeCoordinator(
+        _ scanners: [any PersistenceScanner],
+        verification: @escaping ScanCoordinator.Verification = { _ in .unsigned }
+    ) -> ScanCoordinator {
+        ScanCoordinator(scanners: scanners, hostname: { "test-host" }, verification: verification)
+    }
+
+    /// Returns one item pointing at a real file.
+    private struct ExecutableScanner: PersistenceScanner {
+        var category: PersistenceCategory = .loginItems
+        let requiresPrivilege = false
+        var scanPaths: [String] { [] }
+        let paths: [String]
+
+        func scan() async throws -> ScanOutcome {
+            ScanOutcome(items: paths.map {
+                PersistenceItem(category: category, name: $0, configPath: "/x", executablePath: $0)
+            })
+        }
+    }
+
     // MARK: - Aggregation
 
     func testAggregatesItemsAndErrorsFromEveryScanner() async {
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(category: .launchDaemons, itemNames: ["a", "b"]),
             FakeScanner(
                 category: .cronJobs,
@@ -80,7 +102,7 @@ final class ScanCoordinatorTests: XCTestCase {
     /// The whole point of the error channel: an unreadable directory must be
     /// distinguishable from an empty one.
     func testScannerErrorsSurviveToTheResult() async {
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(
                 category: .launchAgents,
                 itemNames: [],
@@ -101,7 +123,7 @@ final class ScanCoordinatorTests: XCTestCase {
     }
 
     func testThrowingScannerBecomesAnErrorNotACrash() async {
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FailingScanner(category: .pamModules),
             FakeScanner(category: .launchDaemons, itemNames: ["survivor"]),
         ])
@@ -119,7 +141,7 @@ final class ScanCoordinatorTests: XCTestCase {
     func testWedgedScannerTimesOutWithoutStallingTheScan() async {
         // An attacker who can plant a FIFO in $HOME could otherwise hang every
         // scan forever. One category degrades; the rest complete.
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             HangingScanner(category: .shellProfiles),
             FakeScanner(category: .launchDaemons, itemNames: ["ok"]),
         ])
@@ -142,7 +164,7 @@ final class ScanCoordinatorTests: XCTestCase {
 
     func testCategoryFilterRestrictsWhichScannersRun() async {
         // `--category` used to run all 36 scanners and filter afterwards.
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(category: .launchDaemons, itemNames: ["daemon"]),
             FakeScanner(category: .cronJobs, itemNames: ["cron"]),
         ])
@@ -167,7 +189,7 @@ final class ScanCoordinatorTests: XCTestCase {
     func testPrivilegedScannerStillRunsWhenNotRoot() async throws {
         try XCTSkipIf(getuid() == 0, "this test describes the unprivileged case")
 
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(
                 category: .backgroundTaskManagement,
                 requiresPrivilege: true,
@@ -184,7 +206,7 @@ final class ScanCoordinatorTests: XCTestCase {
 
     /// A privileged scanner that genuinely cannot proceed reports its own error.
     func testPrivilegedScannerReportsItsOwnCoverageGap() async {
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(
                 category: .configurationProfiles,
                 requiresPrivilege: true,
@@ -208,7 +230,7 @@ final class ScanCoordinatorTests: XCTestCase {
     func testConcurrentScansDoNotInterleave() async {
         // Two scans on one coordinator used to interleave their progress counters,
         // and whichever finished first cleared `isScanning` while the other ran.
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(category: .launchDaemons, itemNames: ["a"], delay: .milliseconds(200)),
         ])
 
@@ -228,7 +250,7 @@ final class ScanCoordinatorTests: XCTestCase {
     // MARK: - Progress reporting
 
     func testProgressReachesCompleteAndIsMonotonic() async {
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(category: .launchDaemons, itemNames: ["a"]),
             FakeScanner(category: .cronJobs, itemNames: ["b"]),
         ])
@@ -286,7 +308,7 @@ final class ScanCoordinatorTests: XCTestCase {
     // MARK: - Provenance
 
     func testResultRecordsWhetherItRanAsRoot() async {
-        let coordinator = ScanCoordinator(scanners: [
+        let coordinator = makeCoordinator([
             FakeScanner(category: .launchDaemons, itemNames: ["a"]),
         ])
         let result = await coordinator.performFullScan()
@@ -294,5 +316,154 @@ final class ScanCoordinatorTests: XCTestCase {
         XCTAssertEqual(result.ranAsRoot, getuid() == 0)
         XCTAssertEqual(result.schemaVersion, ScanResult.currentSchemaVersion)
         XCTAssertFalse(result.toolVersion.isEmpty)
+    }
+
+    func testHostnameIsInjected() async {
+        let result = await makeCoordinator([]).performFullScan()
+        XCTAssertEqual(result.hostname, "test-host")
+    }
+
+    // MARK: - Cancellation
+
+    /// A cancelled scan returned its items unanalyzed, all labelled Medium, and
+    /// claimed to have covered every category.
+    func testCancelledScanIsAnalyzedAndMarkedPartial() async throws {
+        let coordinator = makeCoordinator([
+            ExecutableScanner(paths: ["/tmp/evil"]),
+            HangingScanner(category: .cronJobs),
+        ])
+        let scan = Task { await coordinator.performFullScan() }
+        while coordinator.progress.completedScanners < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let cancelled = Date()
+        scan.cancel()
+        let result = await scan.value
+
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 5,
+                          "cancelling must not wait for the slowest scanner")
+        XCTAssertTrue(result.isPartial)
+        XCTAssertTrue(result.hasCoverageGaps)
+        XCTAssertEqual(result.items.map(\.riskLevel), [.critical])
+        XCTAssertEqual(result.scannedCategories, [.loginItems])
+    }
+
+    func testTimedOutScannerIsNotReportedAsCovered() async {
+        let result = await makeCoordinator([
+            HangingScanner(category: .shellProfiles),
+            FakeScanner(category: .launchDaemons, itemNames: ["ok"]),
+        ]).performFullScan(options: ScanOptions(perScannerTimeout: 0.2))
+        XCTAssertEqual(result.scannedCategories, [.launchDaemons])
+        XCTAssertFalse(result.isPartial, "it ran to the end; the gap is in `errors`")
+    }
+
+    func testPartialFlagSurvivesFilteringAndDecodesFromOldReports() throws {
+        let result = ScanResult(
+            hostname: "h", items: [], errors: [], scanDuration: 0, isPartial: true
+        )
+        XCTAssertTrue(result.filtered(items: [], describedBy: ["x"]).isPartial)
+
+        let encoded = try JSONEncoder().encode(result)
+        XCTAssertTrue(try JSONDecoder().decode(ScanResult.self, from: encoded).isPartial)
+
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        json.removeValue(forKey: "isPartial")
+        let old = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertFalse(try JSONDecoder().decode(ScanResult.self, from: old).isPartial)
+    }
+
+    // MARK: - Signature verification phase
+
+    func testStuckVerificationTimesOutWithoutHoldingTheScan() async throws {
+        let paths = try makeFiles(["stuck", "fine"])
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let coordinator = makeCoordinator([ExecutableScanner(paths: paths)]) { path in
+            if path.hasSuffix("stuck") { release.wait() }
+            return SigningInfo(isSigned: true, isAppleSigned: true)
+        }
+        let result = await coordinator.performFullScan(
+            options: ScanOptions(perItemVerificationTimeout: 0.3)
+        )
+        let statuses = Dictionary(uniqueKeysWithValues: result.items.map {
+            (($0.name as NSString).lastPathComponent, $0.signingInfo?.status)
+        })
+        XCTAssertEqual(statuses, ["stuck": .timedOut, "fine": .valid])
+        XCTAssertEqual(result.unverifiedItems.count, 1)
+        XCTAssertTrue(result.unsignedItems.isEmpty, "timed out is not the same as unsigned")
+    }
+
+    func testCancellationDuringVerificationReturnsPromptly() async throws {
+        let paths = try makeFiles(["stuck"])
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let coordinator = makeCoordinator([ExecutableScanner(paths: paths)]) { _ in
+            release.wait()
+            return .unsigned
+        }
+        let scan = Task { await coordinator.performFullScan() }
+        while coordinator.progress.phase != .verifyingSignatures
+                || coordinator.progress.verificationTotal == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let cancelled = Date()
+        scan.cancel()
+        let result = await scan.value
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 5)
+        XCTAssertTrue(result.isPartial)
+        XCTAssertEqual(result.items.count, 1)
+        XCTAssertNil(result.items.first?.signingInfo)
+    }
+
+    /// The count sat at 0/N for the whole phase and jumped to N at the end.
+    func testVerificationProgressIsPublishedWhileRunning() async throws {
+        let paths = try makeFiles(["first", "second"])
+        let release = DispatchSemaphore(value: 0)
+        let coordinator = makeCoordinator([ExecutableScanner(paths: paths)]) { path in
+            if path.hasSuffix("second") { release.wait() }
+            return .unsigned
+        }
+        let scan = Task { await coordinator.performFullScan() }
+        let deadline = Date().addingTimeInterval(10)
+        while coordinator.progress.verificationCompleted == 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(coordinator.progress.verificationCompleted, 1)
+        XCTAssertEqual(coordinator.progress.verificationTotal, 2)
+        XCTAssertEqual(coordinator.progress.phase, .verifyingSignatures)
+        release.signal()
+        _ = await scan.value
+    }
+
+    // MARK: - Timeout helper
+
+    func testWithTimeoutReturnsAtOnceWhenCancelled() async {
+        let task = Task {
+            try await ScanCoordinator.withTimeout(seconds: 60) {
+                // Ignores cancellation, as blocking code does.
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 8) { c.resume() }
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        let start = Date()
+        task.cancel()
+        let result = await task.result
+        XCTAssertLessThan(Date().timeIntervalSince(start), 4)
+        guard case .failure(let error) = result, error is CancellationError else {
+            return XCTFail("expected cancellation, got \(result)")
+        }
+    }
+
+    private func makeFiles(_ names: [String]) throws -> [String] {
+        let directory = NSTemporaryDirectory() + "Verify-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: directory) }
+        return try names.map {
+            let path = directory + "/" + $0
+            try Data("x".utf8).write(to: URL(fileURLWithPath: path))
+            return path
+        }
     }
 }

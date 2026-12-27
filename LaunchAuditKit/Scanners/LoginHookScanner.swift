@@ -14,29 +14,48 @@ public struct LoginHookScanner: PersistenceScanner {
     /// `~/Library/Preferences/com.apple.loginwindow.plist`. Hooks are never there,
     /// so the scanner was a guaranteed false negative on a mechanism it itself
     /// rates high risk.
-    private let domains = [
-        "/private/var/root/Library/Preferences/com.apple.loginwindow.plist",
-        "/Library/Preferences/com.apple.loginwindow.plist",
-    ]
+    static let rootDomain = HelperConstants.rootLoginWindowPreferences
+    static let sharedDomain = "/Library/Preferences/com.apple.loginwindow.plist"
+
+    /// Reads a file this process may not. Three outcomes, kept apart: data, nil when
+    /// the file does not exist (no hooks), and a thrown error when nobody could
+    /// look, which must not pass for "no hooks".
+    typealias PrivilegedRead = @Sendable (_ path: String) async throws -> Data?
+
+    private let domains: [String]
+    private let privilegedRead: PrivilegedRead
 
     public var scanPaths: [String] { domains }
 
-    public init() {}
+    public init() { self.init(privilegedRead: Self.readThroughHelper) }
+
+    init(
+        domains: [String] = [Self.rootDomain, Self.sharedDomain],
+        privilegedRead: @escaping PrivilegedRead
+    ) {
+        self.domains = domains
+        self.privilegedRead = privilegedRead
+    }
+
+    /// The helper hands out root's domain only; the shared one is world-readable.
+    private static let readThroughHelper: PrivilegedRead = { path in
+        guard path == rootDomain else {
+            throw SafeRead.Failure.cannotOpen(path: path, errno: EACCES)
+        }
+        return try await PrivilegedCommand.readRootLoginWindowPreferences().data
+    }
 
     public func scan() async throws -> ScanOutcome {
         var outcome = ScanOutcome()
 
-        var readAny = false
-
         for domain in domains {
-            guard PathUtilities.exists(domain) else { continue }
-            readAny = true
-
             let dict: [String: Any]
             do {
-                dict = try PlistParser().parse(at: domain)
+                // nil means the file is known not to exist, which is clean.
+                guard let data = try await read(domain) else { continue }
+                dict = try PlistParser().parse(data: data)
             } catch {
-                outcome.errors.append(scanError(error, path: domain))
+                outcome.errors.append(coverageError(error, domain: domain))
                 continue
             }
 
@@ -73,18 +92,30 @@ public struct LoginHookScanner: PersistenceScanner {
             }
         }
 
-        // Root's preference domain is unreadable without privileges, so an empty
-        // result here means "could not look", not "nothing installed".
-        if !readAny, !PathUtilities.isRoot {
-            outcome.errors.append(ScanError(
-                category: category,
-                message: "Login and logout hooks live in root's preference domain, "
-                    + "which needs privileges to read. Re-run with "
-                    + "`sudo launchaudit scan` to cover this category.",
-                isPermissionDenied: true
-            ))
-        }
-
         return outcome
+    }
+
+    /// Contents of a preference file, or nil when it does not exist.
+    private func read(_ path: String) async throws -> Data? {
+        do {
+            return try SafeRead.data(atPath: path)
+        } catch let failure as SafeRead.Failure {
+            if case .cannotOpen(_, let code) = failure, code == ENOENT { return nil }
+            guard failure.isPermissionDenied, !PathUtilities.isRoot else { throw failure }
+            return try await privilegedRead(path)
+        }
+    }
+
+    /// Each unreadable domain is its own gap. Reading `/Library/Preferences` used
+    /// to silence the error for root's domain, which is where hooks actually live.
+    private func coverageError(_ error: Error, domain: String) -> ScanError {
+        // Each domain is one file, so a malformed one hides whatever it configures.
+        guard ScanErrorFactory.losesCoverage(error) else {
+            return scanError(error, path: domain, lostCoverage: true)
+        }
+        return ScanErrorFactory.needsPrivilege(
+            "Login and logout hooks could not be checked",
+            error: error, category: category, path: domain
+        )
     }
 }

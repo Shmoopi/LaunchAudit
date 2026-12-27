@@ -11,7 +11,11 @@ import Foundation
 /// - Apple-signed items in system paths → capped at `.informational`
 /// - Apple-signed items elsewhere → capped at `.low`
 /// - Signed + notarized items → capped at `.low` unless a hard override applies
+/// - Developer ID items whose notarization cannot be confirmed offline → capped at
+///   `.medium`, the honest middle
 /// - Non-notarized root items at boot → explicitly escalated
+/// - Altered or revoked signatures, and root jobs a non-root user can replace →
+///   never capped
 ///
 /// This produces consistent, explainable risk labels where notarized items
 /// from known developers stay low-risk, while unsigned or ad-hoc binaries
@@ -52,6 +56,11 @@ public struct RiskClassifier: Sendable {
             // The generic wording claims root; say who it actually runs as.
             mechanism.reasons = ["System-wide daemon, runs as user \u{201C}\(user)\u{201D}"]
         }
+        let isReplacedBinary = Self.isReplacedBinary(item)
+        if isReplacedBinary {
+            mechanism = (.low, ["Its file on disk was replaced after it started — normal after a "
+                + "software update, until the program is restarted"])
+        }
         let context = classifyExecutionContext(
             runContext: item.runContext,
             owner: item.owner,
@@ -74,6 +83,7 @@ public struct RiskClassifier: Sendable {
             category: item.category,
             rawMetadata: item.rawMetadata
         )
+        let escalation = classifyPrivilegeEscalation(item)
         let interpreter = classifyInterpreterUse(item)
         let entitlements = classifyEntitlements(item.signingInfo)
 
@@ -83,6 +93,7 @@ public struct RiskClassifier: Sendable {
         allReasons.append(contentsOf: mechanism.reasons)
         allReasons.append(contentsOf: context.reasons)
         allReasons.append(contentsOf: location.reasons)
+        allReasons.append(contentsOf: escalation.reasons)
         allReasons.append(contentsOf: temporal.reasons)
         allReasons.append(contentsOf: content.reasons)
         allReasons.append(contentsOf: interpreter.reasons)
@@ -107,10 +118,10 @@ public struct RiskClassifier: Sendable {
             content.level,
             interpreter.level,
             entitlements.level,
+            escalation.level,
         ]
-        if !item.riskReasons.isEmpty {
-            dimensionLevels.append(item.riskLevel)
-        }
+        let scannerLevel: RiskLevel = item.riskReasons.isEmpty ? .informational : item.riskLevel
+        dimensionLevels.append(scannerLevel)
 
         // Mechanism severity describes what a mechanism *could* do, not what this
         // item is doing, so it must not drive the verdict on its own.
@@ -122,12 +133,15 @@ public struct RiskClassifier: Sendable {
         // evidence appears.
         let evidence = [
             signing.level, context.level, location.level, temporal.level,
-            content.level, interpreter.level, entitlements.level,
+            content.level, interpreter.level, entitlements.level, escalation.level,
+            // A scanner that gives reasons has looked at the item itself. Leaving
+            // its verdict out cut an explained High to Medium.
+            scannerLevel,
         ].max() ?? .informational
 
         var rawMax = dimensionLevels.max() ?? .medium
 
-        if Self.selfEvidentCategories.contains(item.category) {
+        if Self.selfEvidentCategories.contains(item.category), !isReplacedBinary {
             // No gating: the mechanism is the evidence.
         } else if evidence == .informational {
             // Nothing was actually found. A powerful mechanism in a clean state is
@@ -143,8 +157,17 @@ public struct RiskClassifier: Sendable {
             item: item,
             locationLevel: location.level,
             interpreterLevel: interpreter.level,
-            entitlementLevel: entitlements.level
+            entitlementLevel: entitlements.level,
+            contentLevel: content.level,
+            escalationLevel: escalation.level
         )
+
+        // Every update leaves processes like this, and the file now on disk is not
+        // the code that is running, so its signature decides nothing. Running from a
+        // directory anyone can write to is a separate finding and still counts.
+        if isReplacedBinary, location.level < .critical {
+            finalLevel = min(finalLevel, .medium)
+        }
 
         // An item the system will not run is a finding worth keeping, but it is
         // not an active threat. Demote it one level and say so, rather than
@@ -155,6 +178,12 @@ public struct RiskClassifier: Sendable {
         }
 
         return Assessment(level: finalLevel, reasons: allReasons, mitigations: mitigations)
+    }
+
+    /// A running process whose file was swapped for another, as opposed to deleted.
+    private static func isReplacedBinary(_ item: PersistenceItem) -> Bool {
+        item.category == .filelessProcesses
+            && item.rawMetadata["BinaryReplaced"]?.boolValue == true
     }
 
     // MARK: - Dimension: Signing Trust
@@ -196,7 +225,8 @@ public struct RiskClassifier: Sendable {
         // If signing somehow reports signed (binary target in a script category),
         // fall through to normal checks.
         if Self.scriptCategories.contains(category) {
-            guard let signing = signing, signing.isSigned else {
+            guard let signing = signing,
+                  signing.isSigned || signing.status == .notRegularFile else {
                 return (.informational, [], [])
             }
         }
@@ -208,11 +238,41 @@ public struct RiskClassifier: Sendable {
             return (.informational, [], [])
         }
 
+        switch signing.status {
+        case .invalid:
+            return (.critical, ["Signature is broken — the file was modified after it was signed"], [])
+        case .revoked:
+            return (.critical, ["Apple revoked this software's certificate or notarization"], [])
+        case .notRegularFile:
+            return (.high, ["Not a regular file (a pipe, socket, device or folder) where a "
+                + "program was expected — it cannot be verified"], [])
+        case .timedOut:
+            return (.high, ["Signature check did not finish in time — the file may be built "
+                + "to stall inspection"], [])
+        case .unreadable:
+            return (.medium, ["Signature could not be checked — the file is not readable"], [])
+        case .notFound:
+            return (.medium, ["Code signing could not be verified"], [])
+        case .untrusted:
+            var reasons = ["Signed, but the signature does not prove who made it — "
+                + "self-made or expired certificate, or an incomplete seal"]
+            if let claimed = signing.claimedTeamIdentifier {
+                reasons.append("Claims to be from team \(claimed), which could not be confirmed")
+            }
+            return (.high, reasons, [])
+        case .valid, .adHoc, .unsigned:
+            break
+        }
+
         // Ad-hoc first: a signature with no identity behind it is a classic malware
         // indicator, and it must be named as such rather than falling through to
         // the milder "signed but not notarized" or generic "unsigned" wording.
         if signing.isAdHocSigned {
-            return (.high, ["Ad-hoc signed — signature carries no developer identity"], [])
+            var reasons = ["Ad-hoc signed — signature carries no developer identity"]
+            if let claimed = signing.claimedTeamIdentifier {
+                reasons.append("Falsely claims to be from team \(claimed)")
+            }
+            return (.high, reasons, [])
         }
 
         if !signing.isSigned {
@@ -235,7 +295,17 @@ public struct RiskClassifier: Sendable {
         if let team = signing.teamIdentifier {
             mitigations.append("Signed by team \(team)")
         }
-        return (.medium, ["Signed but not notarized"], mitigations)
+        switch signing.notarization {
+        case .appStore:
+            return (.low, [], ["Distributed through the Mac App Store"] + mitigations)
+        case .unknownOffline:
+            mitigations.insert("Signed with an Apple-issued Developer ID", at: 0)
+            mitigations.append("Notarization could not be confirmed without going online — "
+                + "standalone programs cannot carry their own proof")
+            return (.low, [], mitigations)
+        case .notarized, .notNotarized, .notApplicable:
+            return (.medium, ["Signed but not notarized"], mitigations)
+        }
     }
 
     // MARK: - Dimension: Interpreter use
@@ -251,72 +321,171 @@ public struct RiskClassifier: Sendable {
     func classifyInterpreterUse(
         _ item: PersistenceItem
     ) -> (level: RiskLevel, reasons: [String]) {
-        guard let payload = item.interpretedPayload else { return (.informational, []) }
         // Shell profiles and periodic scripts *are* scripts; the interpreter is
         // the point, and their content is analyzed by their own scanners.
         guard !Self.scriptCategories.contains(item.category) else {
             return (.informational, [])
         }
 
-        let interpreter = (item.executablePath ?? "").isEmpty
-            ? "an interpreter"
-            : ((item.executablePath ?? "") as NSString).lastPathComponent
+        guard let resolution = item.interpreterResolution else {
+            return classifyOrdinaryCommand(item)
+        }
 
-        switch payload {
-        case .inlineScript(let body):
-            var level: RiskLevel = .high
-            var reasons = [
-                "Runs an inline \(interpreter) command rather than a signed binary"
-            ]
-            if let suspicious = Self.suspiciousCommandReason(body) {
-                level = .critical
-                reasons.append(suspicious)
+        var level: RiskLevel
+        var reasons: [String] = []
+        let runner = resolution.runner
+
+        if let actual = item.interpreterPath, actual != item.executablePath {
+            // A renamed copy of an Apple tool, recognized by its signature.
+            reasons.append("Executable is a renamed copy of Apple's "
+                + (actual as NSString).lastPathComponent)
+        }
+
+        switch resolution.kind {
+        case .inline(let body) where item.category == .cronJobs:
+            // Every cron entry is a shell command; that is what cron is. Judge what
+            // the command does.
+            level = .low
+            reasons.append("Runs a shell command on a schedule")
+            if let suspicious = CommandHeuristics.suspicion(in: body) {
+                level = suspicious.isRemoteExecution ? .critical : .high
+                reasons.append(suspicious.reason)
+            }
+            for target in item.commandTargets {
+                assessCronTarget(target, level: &level, reasons: &reasons)
             }
             reasons.append("Command: \(Self.truncate(body, to: 160))")
-            return (level, reasons)
+
+        case .inline(let body):
+            level = .high
+            reasons.append("Runs an inline \(runner) command rather than a signed binary")
+            if let suspicious = CommandHeuristics.suspicion(in: body) {
+                level = .critical
+                reasons.append(suspicious.reason)
+            }
+            reasons.append("Command: \(Self.truncate(body, to: 160))")
+
+        case .tool(let commandLine):
+            level = .medium
+            reasons.append("Runs \(runner), whose behavior is set entirely by its arguments")
+            if let suspicious = CommandHeuristics.suspicion(in: commandLine) {
+                level = max(level, suspicious.isRemoteExecution ? .critical : .high)
+                reasons.append(suspicious.reason)
+            }
+            reasons.append("Command: \(Self.truncate(commandLine, to: 160))")
+
+        case .module(let name):
+            level = .medium
+            reasons.append("Runs a \(runner) module rather than a signed binary: "
+                + Self.truncate(name, to: 160))
 
         case .script(let path):
-            var level: RiskLevel = .medium
-            var reasons = ["Runs a \(interpreter) script rather than a signed binary"]
+            level = .medium
+            reasons.append("Runs a \(runner) script rather than a signed binary")
+            assessTarget(path, noun: "Script", level: &level, reasons: &reasons)
 
-            if PathUtilities.isInWorldWritableDirectory(path) {
-                level = .critical
-                reasons.append("Script is in a world-writable directory: \(path)")
-            } else if !PathUtilities.isAppleOwnedPath(path), PathUtilities.isWritableByNonRoot(path) {
-                level = .high
-                reasons.append("Script is writable by a non-root user: \(path)")
-            }
-            if !PathUtilities.exists(path) {
-                if level < .medium { level = .medium }
-                reasons.append("Referenced script does not exist (orphaned): \(path)")
-            }
-            return (level, reasons)
+        case .command(let path):
+            // The signature check follows the wrapper to this binary, so being
+            // started through `nohup` or `env` is not a finding in itself.
+            level = .low
+            reasons.append("Started through \(runner): \(path)")
+            assessTarget(path, noun: "Program", level: &level, reasons: &reasons)
+
+        case .none:
+            level = .medium
+            let command = ([runner] + item.argumentsAfterProcessName).joined(separator: " ")
+            reasons.append("Starts \(runner) without an identifiable script — "
+                + "what it runs is unknown: \(Self.truncate(command, to: 160))")
+        }
+
+        // The payload is not always where the grammar says. Look at the raw
+        // arguments as well, holding out for unmistakable signs.
+        if level < .critical,
+           let suspicious = CommandHeuristics.suspicion(
+               in: item.argumentsAfterProcessName.joined(separator: " ")
+           ), suspicious.isRemoteExecution {
+            level = .critical
+            reasons.append(suspicious.reason)
+        }
+        return (level, reasons)
+    }
+
+    /// Whether the user could edit their own script is not asked here: it is their
+    /// crontab. Root's is covered by `classifyPrivilegeEscalation`.
+    private func assessCronTarget(
+        _ target: ShellCommand.Target, level: inout RiskLevel, reasons: inout [String]
+    ) {
+        let path = target.path
+        let noun = target.isInterpreted ? "script" : "program"
+        if PathUtilities.isInWorldWritableDirectory(path) {
+            level = .critical
+            reasons.append("Runs a \(noun) from a world-writable directory: \(path)")
+        }
+        if PathUtilities.isHidden(path) {
+            level = max(level, .high)
+            reasons.append("Runs a hidden \(noun): \(path)")
+        } else if path.contains("/.") {
+            level = max(level, .medium)
+            reasons.append("Runs a \(noun) from a hidden folder: \(path)")
+        }
+        if !PathUtilities.exists(path) {
+            level = max(level, .medium)
+            reasons.append("Referenced \(noun) does not exist (orphaned): \(path)")
         }
     }
 
-    /// Hallmarks of a download-and-execute or hide-from-view payload.
-    private static func suspiciousCommandReason(_ body: String) -> String? {
-        let lowered = body.lowercased()
-        let networkTools = ["curl ", "wget ", "nscurl ", "/dev/tcp/", "nc ", "ncat "]
-        let executors = ["| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh",
-                         "eval ", "osascript", "base64 -d", "base64 --decode"]
+    private func assessTarget(
+        _ path: String, noun: String, level: inout RiskLevel, reasons: inout [String]
+    ) {
+        // A relative or bare name cannot be located from here, so its absence
+        // would mean nothing.
+        guard path.hasPrefix("/") else { return }
+        if PathUtilities.isInWorldWritableDirectory(path) {
+            level = .critical
+            reasons.append("\(noun) is in a world-writable directory: \(path)")
+        } else if noun == "Script", !PathUtilities.isAppleOwnedPath(path),
+                  PathUtilities.isWritableByNonRoot(path) {
+            level = max(level, .high)
+            reasons.append("Script is writable by a non-root user: \(path)")
+        }
+        if !PathUtilities.exists(path) {
+            level = max(level, .medium)
+            reasons.append("Referenced \(noun.lowercased()) does not exist (orphaned): \(path)")
+        }
+    }
 
-        let fetches = networkTools.contains { lowered.contains($0) }
-        let executes = executors.contains { lowered.contains($0) }
+    /// An executable that is not an interpreter can still be handed a shell
+    /// command, or be one of Apple's tools for starting other things.
+    private func classifyOrdinaryCommand(
+        _ item: PersistenceItem
+    ) -> (level: RiskLevel, reasons: [String]) {
+        guard let executable = item.executablePath, !item.isOnSealedSystemVolume else {
+            return (.informational, [])
+        }
+        let arguments = item.argumentsAfterProcessName
+        guard !arguments.isEmpty else { return (.informational, []) }
 
-        if fetches && executes {
-            return "Downloads and executes remote code"
+        var level: RiskLevel = .informational
+        var reasons: [String] = []
+
+        if let inner = SystemCommands.wrappedCommand(executable: executable, arguments: arguments) {
+            let command = inner.joined(separator: " ")
+            level = .medium
+            reasons.append("Starts another command: \(Self.truncate(command, to: 160))")
+            if CommandHeuristics.suspicion(in: command) != nil { level = .high }
+        } else if let finding = SystemCommands.finding(executable: executable, arguments: arguments) {
+            level = finding.level
+            reasons.append(finding.reason)
         }
-        if fetches {
-            return "Contacts the network on execution"
+
+        let commandLine = arguments.joined(separator: " ")
+        if let suspicious = CommandHeuristics.suspicion(in: commandLine),
+           suspicious.isRemoteExecution {
+            level = .critical
+            reasons.append(suspicious.reason)
+            reasons.append("Arguments: \(Self.truncate(commandLine, to: 160))")
         }
-        if lowered.contains("base64 -d") || lowered.contains("base64 --decode") {
-            return "Decodes and runs obfuscated content"
-        }
-        if lowered.contains("eval ") {
-            return "Evaluates dynamically constructed code"
-        }
-        return nil
+        return (level, reasons)
     }
 
     private static func truncate(_ text: String, to limit: Int) -> String {
@@ -417,6 +586,7 @@ public struct RiskClassifier: Sendable {
             reasons.append("Event-triggered execution")
         case .shellProfiles:
             level = .medium
+            reasons.append("Applied to every new shell session")
         case .systemExtensions:
             level = .medium
         case .directoryServicesPlugins:
@@ -499,7 +669,14 @@ public struct RiskClassifier: Sendable {
             if case .system = owner { return true }
             return false
         }()
-        let isNotarized = signing?.isNotarized ?? false
+        // "Unknown" is not "no": a standalone daemon cannot carry a ticket, so
+        // treating the two alike rated properly notarized helpers High.
+        let isNotarized: Bool = {
+            switch signing?.notarization {
+            case .notarized, .unknownOffline, .appStore: return true
+            case .notNotarized, .notApplicable, nil: return false
+            }
+        }()
         let isApple = signing?.isAppleSigned ?? false || isAppleOwned
 
         // Apple's own software doesn't get context escalation. `isAppleOwned`
@@ -576,14 +753,17 @@ public struct RiskClassifier: Sendable {
                 reasons.append("Executable in world-writable directory: \(exec)")
             }
 
-            if !PathUtilities.exists(exec) {
+            // A bare name (`Program` = `mytool`) is searched for in launchd's PATH, so
+            // it cannot be declared missing from here.
+            if exec.hasPrefix("/"), !PathUtilities.exists(exec) {
                 if level < .medium { level = .medium }
                 reasons.append("Referenced executable does not exist (orphaned)")
             }
         }
 
         // Path-shaped arguments pointing somewhere anyone can write.
-        for argument in arguments.dropFirst() where argument.hasPrefix("/") {
+        // Every argument counts: not all scanners put the program name first.
+        for argument in arguments where argument.hasPrefix("/") && argument != executablePath {
             if PathUtilities.isInWorldWritableDirectory(argument) {
                 level = .critical
                 reasons.append("Argument references a world-writable path: \(argument)")
@@ -663,7 +843,102 @@ public struct RiskClassifier: Sendable {
             }
         }
 
+        // The job's own environment. launchd passes these to the program it starts,
+        // and each of them makes some program load code that its signature does not
+        // cover.
+        if category == .launchAgents || category == .launchDaemons,
+           case .dictionary(let environment)? = rawMetadata["EnvironmentVariables"] {
+            var level: RiskLevel = .informational
+            var reasons: [String] = []
+            for (name, value) in environment.sorted(by: { $0.key < $1.key }) {
+                guard let severity = DangerousEnvironment.level(for: name) else { continue }
+                let text = value.stringValue ?? ""
+                level = max(level, severity)
+                reasons.append("Environment sets \(name), which can load outside code"
+                    + (text.isEmpty ? "" : ": \(Self.truncate(text, to: 120))"))
+                if text.split(separator: ":").contains(where: {
+                    $0.hasPrefix("/") && PathUtilities.isInWorldWritableDirectory(String($0))
+                }) {
+                    level = .critical
+                    reasons.append("\(name) points into a world-writable directory")
+                }
+            }
+            return (level, reasons)
+        }
+
         return (.informational, [])
+    }
+
+    // MARK: - Dimension: Privilege Escalation
+
+    /// Evaluate whether a non-root user could change what root runs.
+    ///
+    /// World-writable directories were the only case considered, but a root daemon
+    /// whose program sits in someone's home folder, or in a Homebrew prefix they
+    /// own, hands that account root just the same. Who signed the current file is
+    /// beside the point: it can be replaced.
+    func classifyPrivilegeEscalation(
+        _ item: PersistenceItem
+    ) -> (level: RiskLevel, reasons: [String]) {
+        guard Self.runsAsRoot(item) else { return (.informational, []) }
+
+        var candidates: [(noun: String, path: String)] = []
+        if let executable = item.executablePath { candidates.append(("Executable", executable)) }
+        if let target = item.effectiveExecutablePath, target != item.executablePath {
+            candidates.append(("Script", target))
+        }
+        for target in item.commandTargets {
+            candidates.append((target.isInterpreted ? "Script" : "Program", target.path))
+        }
+        if let config = item.configPath, config != item.executablePath {
+            candidates.append(("Configuration", config))
+        }
+
+        var reasons: [String] = []
+        for (noun, path) in candidates {
+            guard let writable = PathUtilities.nonRootWritableComponent(of: path) else { continue }
+            let isFileItself = writable == PathUtilities.resolvedPath(path)
+            reasons.append(isFileItself
+                ? "Runs as root, but a non-root user can modify its \(noun.lowercased()): \(path)"
+                : "Runs as root, but a non-root user can replace its \(noun.lowercased()) "
+                    + "through \(writable)")
+        }
+        return reasons.isEmpty ? (.informational, []) : (.high, reasons)
+    }
+
+    /// Whether the item's code executes with root privileges.
+    ///
+    /// `owner` alone does not say: `/Library/LaunchAgents` is installed by root but
+    /// runs as whoever logs in.
+    private static func runsAsRoot(_ item: PersistenceItem) -> Bool {
+        guard case .system = item.owner else { return false }
+
+        // Registered from inside its own app through SMAppService: the system
+        // requires the program to keep the signature that was approved, so
+        // replacing the file does not get it run. Apps in /Applications normally
+        // belong to the user who installed them.
+        if let config = item.configPath,
+           config.contains(".app/Contents/Library/LaunchDaemons/") { return false }
+
+        switch item.category {
+        case .launchDaemons:
+            let user = item.rawMetadata["UserName"]?.stringValue
+            return user == nil || user == "root" || user == "0"
+        case .backgroundTaskManagement:
+            return item.runContext == .boot
+                && (item.configPath?.hasPrefix("/Library/LaunchDaemons/") ?? false)
+        case .cronJobs:
+            // `at` jobs run as the user who queued them, whatever owner is recorded.
+            return item.rawMetadata["Type"]?.stringValue != "at"
+        case .privilegedHelperTools, .periodicTasks, .startupItems, .rcScripts,
+             .emondRules, .loginHooks, .authorizationPlugins,
+             .pamModules, .directoryServicesPlugins:
+            return true
+        // Kernel extensions are not here: macOS loads only root-owned ones, and
+        // from its own staged copy, so a user-writable bundle is not a way in.
+        default:
+            return false
+        }
     }
 
     // MARK: - Trust Capping
@@ -704,7 +979,9 @@ public struct RiskClassifier: Sendable {
         item: PersistenceItem,
         locationLevel: RiskLevel,
         interpreterLevel: RiskLevel,
-        entitlementLevel: RiskLevel
+        entitlementLevel: RiskLevel,
+        contentLevel: RiskLevel,
+        escalationLevel: RiskLevel
     ) -> RiskLevel {
         // Content on the sealed system volume has no separate executable to verify,
         // but SIP guarantees it has not been modified. Without this, every Apple
@@ -715,6 +992,7 @@ public struct RiskClassifier: Sendable {
 
         if item.isOnSealedSystemVolume, !item.isInterpreterFronted {
             let hasOverride = locationOverrides || interpreterLevel >= .medium
+                || escalationLevel >= .high
             return hasOverride ? rawLevel : min(rawLevel, .informational)
         }
 
@@ -728,29 +1006,39 @@ public struct RiskClassifier: Sendable {
         // `.informational` because the *binary* is Apple's.
         let hasHardOverride = locationOverrides
             || item.category == .dylibInjection
-            || item.category == .filelessProcesses
+            || (item.category == .filelessProcesses && !Self.isReplacedBinary(item))
             || item.isInterpreterFronted
             || interpreterLevel >= .medium
-            || entitlementLevel >= .medium
+            || contentLevel >= .high
+            || escalationLevel >= .high
 
         if hasHardOverride { return rawLevel }
+
+        // Weaker findings lift the cap to Medium rather than removing it. Taking it
+        // away let the mechanism's own severity through, so a notarized daemon that
+        // loads plug-ins (hence `disable-library-validation`) was rated High.
+        let ceiling: RiskLevel = entitlementLevel >= .medium || contentLevel >= .medium
+            ? .medium : .low
 
         if signing.isAppleSigned {
             // Apple's binary, registered by Apple's own configuration, or a
             // bundle whose configuration is sealed by Apple's signature.
             if let config = item.configPath,
                PathUtilities.isAppleOwnedPath(config) || item.isConfigCoveredBySignature {
-                return min(rawLevel, .informational)
+                return min(rawLevel, ceiling == .low ? .informational : ceiling)
             }
             // Apple's binary registered from somewhere else: still trustworthy
             // code, but a third party chose to run it. Cap, never raise.
-            return min(rawLevel, .low)
+            return min(rawLevel, ceiling)
         }
 
-        if signing.isNotarized {
-            return min(rawLevel, .low)
+        switch signing.notarization {
+        case .notarized, .appStore:
+            return min(rawLevel, ceiling)
+        case .unknownOffline:
+            return min(rawLevel, .medium)
+        case .notNotarized, .notApplicable:
+            return rawLevel
         }
-
-        return rawLevel
     }
 }

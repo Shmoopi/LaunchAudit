@@ -1,9 +1,13 @@
 import Foundation
 
 public struct ScanResult: Codable, Sendable {
-    /// Version of this report's structure. Bumped when a change would break an
-    /// existing consumer; new optional fields do not require a bump.
-    public static let currentSchemaVersion = 2
+    /// Version of this report's structure, so a consumer can tell which fields to
+    /// expect. Existing keys keep their meaning between versions.
+    ///
+    /// - 2: provenance (`toolVersion`, `ranAsRoot`, `scannedCategories`, filters).
+    /// - 3: `isPartial`, `errors[].lostCoverage`, and per-item signature `status`,
+    ///   `notarization` and `claimedTeamIdentifier`.
+    public static let currentSchemaVersion = 3
 
     public let schemaVersion: Int
     /// Version of LaunchAudit that produced the report.
@@ -25,12 +29,15 @@ public struct ScanResult: Codable, Sendable {
     /// Filters applied to produce this report, if any. A filtered export is
     /// otherwise indistinguishable from a full clean scan.
     public let appliedFilters: [String]
+    /// True when the scan was stopped before it finished. The items are real but
+    /// the absence of one means nothing.
+    public let isPartial: Bool
 
     public init(
         schemaVersion: Int = ScanResult.currentSchemaVersion,
-        toolVersion: String = LaunchAuditVersion.current,
+        toolVersion: String = ToolVersion.current,
         scanDate: Date = Date(),
-        hostname: String = ProcessInfo.processInfo.hostName,
+        hostname: String = LocalHost.name(),
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
         items: [PersistenceItem],
         errors: [ScanError],
@@ -38,7 +45,8 @@ public struct ScanResult: Codable, Sendable {
         ranAsRoot: Bool = false,
         scannedCategories: Set<PersistenceCategory> = Set(PersistenceCategory.allCases),
         hadAuthoritativeLaunchdState: Bool = false,
-        appliedFilters: [String] = []
+        appliedFilters: [String] = [],
+        isPartial: Bool = false
     ) {
         self.schemaVersion = schemaVersion
         self.toolVersion = toolVersion
@@ -52,6 +60,7 @@ public struct ScanResult: Codable, Sendable {
         self.scannedCategories = scannedCategories
         self.hadAuthoritativeLaunchdState = hadAuthoritativeLaunchdState
         self.appliedFilters = appliedFilters
+        self.isPartial = isPartial
     }
 
     /// Copy with a different item set, preserving provenance and recording which
@@ -72,7 +81,8 @@ public struct ScanResult: Codable, Sendable {
             ranAsRoot: ranAsRoot,
             scannedCategories: scannedCategories,
             hadAuthoritativeLaunchdState: hadAuthoritativeLaunchdState,
-            appliedFilters: appliedFilters + filters
+            appliedFilters: appliedFilters + filters,
+            isPartial: isPartial
         )
     }
 
@@ -99,18 +109,21 @@ public struct ScanResult: Codable, Sendable {
         items.filter { !$0.source.isApple }
     }
 
-    /// Items with no valid signature.
-    ///
-    /// "Unverified" is a third state and is counted separately — conflating it
-    /// with unsigned is why the GUI and the CLI used to report different totals
-    /// for the same machine.
+    /// Items with no signature at all. A signature that failed its check and one that
+    /// could not be checked are different facts, counted separately below.
     public var unsignedItems: [PersistenceItem] {
-        items.filter { $0.signingInfo?.isSigned == false }
+        items.filter { $0.signatureSummary == .unsigned }
     }
 
-    /// Items whose signature could not be checked at all.
+    /// Items whose signature is present but modified, revoked or untrusted.
+    public var failedSignatureItems: [PersistenceItem] {
+        items.filter { $0.signatureSummary.isFailedSignature }
+    }
+
+    /// Items whose signature could not be checked: nothing to check, or the check
+    /// did not produce an answer (unreadable, timed out, not a regular file).
     public var unverifiedItems: [PersistenceItem] {
-        items.filter { $0.signingInfo == nil }
+        items.filter { $0.signatureSummary == .unverified }
     }
 
     /// Categories that produced a permission error, so the reader knows which
@@ -119,17 +132,20 @@ public struct ScanResult: Codable, Sendable {
         Set(errors.filter(\.isPermissionDenied).compactMap(\.category))
     }
 
+    /// Errors that left something unexamined, as opposed to one malformed file.
+    public var coverageErrors: [ScanError] { errors.filter(\.lostCoverage) }
+
     /// True when anything prevented full coverage.
     public var hasCoverageGaps: Bool {
-        !errors.isEmpty || !ranAsRoot
+        isPartial || !coverageErrors.isEmpty || !ranAsRoot
     }
 
-    // MARK: - Decoding
+    // MARK: - Coding
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, toolVersion, scanDate, hostname, osVersion
         case items, errors, scanDuration, ranAsRoot, scannedCategories
-        case hadAuthoritativeLaunchdState, appliedFilters
+        case hadAuthoritativeLaunchdState, appliedFilters, isPartial
     }
 
     public init(from decoder: Decoder) throws {
@@ -150,6 +166,28 @@ public struct ScanResult: Codable, Sendable {
             Bool.self, forKey: .hadAuthoritativeLaunchdState
         ) ?? false
         appliedFilters = try c.decodeIfPresent([String].self, forKey: .appliedFilters) ?? []
+        isPartial = try c.decodeIfPresent(Bool.self, forKey: .isPartial) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(toolVersion, forKey: .toolVersion)
+        try c.encode(scanDate, forKey: .scanDate)
+        try c.encode(hostname, forKey: .hostname)
+        try c.encode(osVersion, forKey: .osVersion)
+        try c.encode(items, forKey: .items)
+        try c.encode(errors, forKey: .errors)
+        try c.encode(scanDuration, forKey: .scanDuration)
+        try c.encode(ranAsRoot, forKey: .ranAsRoot)
+        // Sorted: a set's order changes from one run of the program to the next,
+        // which made two exports of the same scan differ.
+        try c.encode(
+            scannedCategories.sorted { $0.rawValue < $1.rawValue }, forKey: .scannedCategories
+        )
+        try c.encode(hadAuthoritativeLaunchdState, forKey: .hadAuthoritativeLaunchdState)
+        try c.encode(appliedFilters, forKey: .appliedFilters)
+        try c.encode(isPartial, forKey: .isPartial)
     }
 }
 
@@ -160,23 +198,33 @@ public struct ScanError: Codable, Sendable, Identifiable, Hashable {
     public let path: String?
     public let message: String
     public let isPermissionDenied: Bool
+    /// True when a category, or part of one, went unexamined because of this: no
+    /// permission, a timeout, a tool that gave no answer, an unreadable directory, a
+    /// file that was refused. False when the location was examined and one entry in
+    /// it was merely broken, such as a malformed plist that launchd cannot load
+    /// either.
+    public let lostCoverage: Bool
 
+    /// - Parameter lostCoverage: defaults to true, so a failure nobody classified
+    ///   is never mistaken for a clean result.
     public init(
         id: UUID = UUID(),
         category: PersistenceCategory?,
         path: String? = nil,
         message: String,
-        isPermissionDenied: Bool = false
+        isPermissionDenied: Bool = false,
+        lostCoverage: Bool = true
     ) {
         self.id = id
         self.category = category
         self.path = path
         self.message = message
         self.isPermissionDenied = isPermissionDenied
+        self.lostCoverage = lostCoverage
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, category, path, message, isPermissionDenied
+        case id, category, path, message, isPermissionDenied, lostCoverage
     }
 
     public init(from decoder: Decoder) throws {
@@ -188,13 +236,20 @@ public struct ScanError: Codable, Sendable, Identifiable, Hashable {
         isPermissionDenied = try c.decodeIfPresent(
             Bool.self, forKey: .isPermissionDenied
         ) ?? false
+        lostCoverage = try c.decodeIfPresent(Bool.self, forKey: .lostCoverage)
+            ?? Self.inferredLostCoverage(
+                path: path, message: message, isPermissionDenied: isPermissionDenied
+            )
     }
-}
 
-/// Single source of truth for the shipped version string.
-public enum LaunchAuditVersion {
-    public static let current: String = {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "1.2.0"
-    }()
+    /// For reports written before the flag existed (schema 2 and older). A failure
+    /// against one configuration file was a malformed file unless it was denied or
+    /// refused; everything else left something unexamined.
+    private static func inferredLostCoverage(
+        path: String?, message: String, isPermissionDenied: Bool
+    ) -> Bool {
+        if isPermissionDenied || message.hasPrefix("Refused to") { return true }
+        guard let path else { return true }
+        return !["plist", "json"].contains((path as NSString).pathExtension)
+    }
 }
