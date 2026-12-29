@@ -7,8 +7,8 @@
 # correct behavior for a security tool, and far better than `sha256 :no_check`,
 # which would install an unverified archive.
 cask "launchaudit" do
-  version "1.2.0"
-  sha256 "PLACEHOLDER_SHA256"
+  version "1.3.0"
+  sha256 "dace5df9ec74f57a977ccc8004d2789c4b508e899b5b60ff3ef75760186687d5"
 
   url "https://github.com/shmoopi/LaunchAudit/releases/download/v#{version}/LaunchAudit-v#{version}.zip",
       verified: "github.com/shmoopi/LaunchAudit/"
