@@ -1,8 +1,8 @@
 # This file is generated on release.
 #
-# release.yml calls update-cask.yml after creating a release; it rewrites `version`
-# and `sha256`, and fails if the placeholder survives. For a release that was missed,
-# run "Update Homebrew Cask" by hand from the Actions tab with the release's tag.
+# `ci/release.sh --publish` rewrites `version` and `sha256` after creating a release,
+# and fails if the placeholder survives. For a release that was missed, run
+# `ci/release.sh <tag> --cask-only --publish`.
 # Until then the checksum below is intentionally invalid: a loud failure is the
 # correct behavior for a security tool, and far better than `sha256 :no_check`,
 # which would install an unverified archive.

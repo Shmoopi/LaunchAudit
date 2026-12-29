@@ -1,9 +1,12 @@
 name: Release
 
+# Releases are cut on the maintainer's Mac with `ci/release.sh`; see "Local CI" in
+# the README. Pushing a tag no longer starts this workflow. It remains as a
+# fallback that can be started by hand: choose the release TAG as the ref to run
+# from (Actions > Release > Run workflow > Use workflow from: Tags), because the
+# job checks that the ref name matches the app version.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
 
 # Each job asks for what it needs.
 permissions:

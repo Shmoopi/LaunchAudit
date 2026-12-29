@@ -7,7 +7,7 @@
 	<key>CFBundleName</key>
 	<string>LaunchAuditHelper</string>
 	<key>CFBundleVersion</key>
-	<string>1.2.0</string>
+	<string>1.3.0</string>
 	<!--
 	  SMAuthorizedClients is an SMJobBless key. This helper is registered with
 	  SMAppService.daemon(plistName:), which does not consult it, so it is

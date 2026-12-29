@@ -24,7 +24,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: net.shmoopi.launchaudit
         INFOPLIST_GENERATION_MODE: GeneratedByXcode
         PRODUCT_NAME: LaunchAudit
-        MARKETING_VERSION: "1.2.0"
+        MARKETING_VERSION: "1.3.0"
         CURRENT_PROJECT_VERSION: "1"
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_ENTITLEMENTS: LaunchAudit/LaunchAudit.entitlements

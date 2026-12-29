@@ -1,10 +1,10 @@
 name: Build
 
+# Builds and tests run on the maintainer's Mac with `ci/build.sh`; see "Local CI"
+# in the README. Nothing starts this workflow automatically. It remains as a way
+# to run the same script on a GitHub runner by hand (Actions > Build > Run workflow).
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 # Least privilege: this job only reads the repository. Without an explicit block
 # it inherits whatever the repository default is, which may be read/write.
@@ -46,29 +46,6 @@ jobs:
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      # `pipefail`, or the step reports the formatter's status and a failed build or
-      # test run passes.
-      - name: Build
-        run: |
-          set -o pipefail
-          xcodebuild build \
-            -project LaunchAudit.xcodeproj \
-            -scheme LaunchAudit \
-            -configuration Debug \
-            -destination 'platform=macOS' \
-            CODE_SIGNING_ALLOWED=NO \
-            | xcbeautify
-
-      - name: Test
-        run: |
-          set -o pipefail
-          xcodebuild test \
-            -project LaunchAudit.xcodeproj \
-            -scheme LaunchAudit \
-            -configuration Debug \
-            -destination 'platform=macOS' \
-            CODE_SIGNING_ALLOWED=NO \
-            | xcbeautify
+      # The same script that runs locally: stage, generate, build, test.
+      - name: Build and test
+        run: ci/build.sh

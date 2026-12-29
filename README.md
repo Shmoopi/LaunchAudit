@@ -599,6 +599,57 @@ open LaunchAudit.xcodeproj
 # 5. Build and run (Cmd+R)
 ```
 
+### Local CI
+
+Builds, tests and releases run on a Mac with the scripts in `ci/`, not on GitHub
+Actions. The workflows in `.github/workflows/` no longer start on a push or a tag;
+they remain only as a way to run the same steps on a GitHub runner by hand.
+
+```bash
+# Build and test the working tree the way a fresh clone would see it
+ci/build.sh
+
+# Build and test the last commit only
+ci/build.sh --head
+```
+
+Both stage the sources under `build/ci/` and generate the project there, so ignored
+local files take no part and `LaunchAudit.xcodeproj` in your checkout is not rewritten.
+
+To run the same check automatically before every push, turn on the tracked
+`pre-push` hook once per clone:
+
+```bash
+git config core.hooksPath ci/hooks
+```
+
+It builds and tests each commit being pushed to a branch and stops the push if that
+fails. Tag pushes are not tested, and `git push --no-verify` skips the check once.
+
+Cutting a release needs a Developer ID Application certificate in your keychain and
+a notarization profile, stored once:
+
+```bash
+xcrun notarytool store-credentials launchaudit-notary --apple-id <apple id> --team-id <team id>
+```
+
+Then:
+
+```bash
+git tag v1.2.3
+
+# Test, sign, notarize and package into build/release/. Nothing is published.
+ci/release.sh v1.2.3
+
+# The same, then push the tag, create the GitHub release and update the Homebrew cask
+ci/release.sh v1.2.3 --publish
+```
+
+The release is built from the tag, not from the working tree, and the script stops if
+the tag disagrees with `MARKETING_VERSION` in `project.yml`. `--skip-notarize` gives a
+signed dry run, and `--cask-only` resyncs `Casks/launchaudit.rb` to a release that is
+already published. `ci/release.sh --help` lists everything.
+
 ### Command-Line Build
 
 Run `xcodegen generate` first, here and before running the tests.

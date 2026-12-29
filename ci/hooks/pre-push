@@ -1,0 +1,35 @@
+#!/bin/bash
+# Runs the local CI (ci/build.sh) on every commit about to be pushed to a branch,
+# and stops the push if the build or the tests fail.
+#
+# Turn it on once per clone:   git config core.hooksPath ci/hooks
+# Skip it for one push:        git push --no-verify
+#
+# Tag pushes and branch deletions are not tested: ci/release.sh tests a tag
+# before it publishes one.
+
+set -uo pipefail
+
+# Git exports these for hooks; they would mislead the git calls in ci/build.sh.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+zero="0000000000000000000000000000000000000000"
+
+commits=()
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue            # deleting a remote branch
+    case "$remote_ref" in refs/heads/*) ;; *) continue ;; esac
+    case " ${commits[*]-} " in *" $local_sha "*) continue ;; esac
+    commits+=("$local_sha")
+done
+
+[ "${#commits[@]}" -gt 0 ] || exit 0
+
+for sha in "${commits[@]}"; do
+    echo "pre-push: running local CI on $(git -C "$repo_root" rev-parse --short "$sha")" >&2
+    if ! "$repo_root/ci/build.sh" --ref "$sha" </dev/null >&2; then
+        echo "pre-push: local CI failed, push stopped (git push --no-verify skips this check)" >&2
+        exit 1
+    fi
+done
